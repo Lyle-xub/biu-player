@@ -14,7 +14,7 @@ import CollectionToolbar, { useCollectionView } from '../components/CollectionTo
 import { IconBack, IconHeart } from '../components/icons';
 
 export default function LikesScreen({ navigation }) {
-  const { likes, playQueue, current, resolveTrackUp } = usePlayer();
+  const { likes, playQueue, current, resolveTrackUp } = usePlayer(['likes', 'playQueue', 'current', 'resolveTrackUp']);
   const openUp = (track) => openTrackUp(navigation, track, resolveTrackUp);
   const collection = useCollectionView(likes);
   const actions = useTrackActions('likes');

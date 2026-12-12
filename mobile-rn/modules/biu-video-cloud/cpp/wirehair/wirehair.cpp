@@ -29,9 +29,12 @@
 #include "wirehair.h"
 #include "WirehairCodec.h"
 
+#include <atomic>
+#include <mutex>
 #include <new> // std::nothrow
 
-static bool m_init = false;
+static std::atomic<bool> m_init{false};
+static std::mutex m_init_mutex;
 
 
 extern "C" {
@@ -72,6 +75,15 @@ WIREHAIR_EXPORT WirehairResult wirehair_init_(int expected_version)
         return Wirehair_InvalidInput;
     }
 
+    if (m_init.load(std::memory_order_acquire)) {
+        return Wirehair_Success;
+    }
+
+    std::lock_guard<std::mutex> lock(m_init_mutex);
+    if (m_init.load(std::memory_order_relaxed)) {
+        return Wirehair_Success;
+    }
+
     const int gfInitResult = gf256_init();
 
     // If gf256 init failed:
@@ -79,7 +91,7 @@ WIREHAIR_EXPORT WirehairResult wirehair_init_(int expected_version)
         return Wirehair_UnsupportedPlatform;
     }
 
-    m_init = true;
+    m_init.store(true, std::memory_order_release);
     return Wirehair_Success;
 }
 
@@ -91,7 +103,7 @@ WIREHAIR_EXPORT WirehairCodec wirehair_encoder_create(
 )
 {
     // If input is invalid:
-    if (!m_init || !message || messageBytes < 1 || blockBytes < 1) {
+    if (!m_init.load(std::memory_order_acquire) || !message || messageBytes < 1 || blockBytes < 1) {
         return nullptr;
     }
 
@@ -100,6 +112,9 @@ WIREHAIR_EXPORT WirehairCodec wirehair_encoder_create(
     // Allocate a new Codec object
     if (!codec) {
         codec = new (std::nothrow) wirehair::Codec;
+        if (!codec) {
+            return nullptr;
+        }
     }
 
     // Initialize codec
@@ -153,7 +168,7 @@ WIREHAIR_EXPORT WirehairCodec wirehair_decoder_create(
 )
 {
     // If input is invalid:
-    if (!m_init || messageBytes < 1 || blockBytes < 1) {
+    if (!m_init.load(std::memory_order_acquire) || messageBytes < 1 || blockBytes < 1) {
         return nullptr;
     }
 
@@ -162,6 +177,9 @@ WIREHAIR_EXPORT WirehairCodec wirehair_decoder_create(
     // Allocate a new Codec object
     if (!codec) {
         codec = new (std::nothrow) wirehair::Codec;
+        if (!codec) {
+            return nullptr;
+        }
     }
 
     // Allocate memory for decoding

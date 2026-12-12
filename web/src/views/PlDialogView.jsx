@@ -11,7 +11,9 @@ export function PlDialog() {
   const isCreate = d.mode === 'create';
   const inputRef = useRef(null);
   useEffect(() => {
-    if (d.open && isCreate) setTimeout(() => inputRef.current?.focus(), 60);
+    if (!d.open || !isCreate) return undefined;
+    const timer = setTimeout(() => inputRef.current?.focus(), 60);
+    return () => clearTimeout(timer);
   }, [d.open, isCreate]);
   const A = () => window.biuActions;
   return (

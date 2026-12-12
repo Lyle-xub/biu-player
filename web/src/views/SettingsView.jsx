@@ -1,4 +1,4 @@
-import React, { useEffect, useRef } from 'react';
+import React, { useEffect, useLayoutEffect, useRef } from 'react';
 import '../../../renderer/video-cloud-settings.js';
 import '../../../renderer/app-update-settings.js';
 import { useSlice } from '../store.js';
@@ -11,16 +11,27 @@ const VQUALITY_OPTIONS = [[64, '720P'], [80, '1080P'], [120, '4K']];
 
 /* 设置弹窗：状态来自 controller 发布的 store，交互回调 window.biuActions。 */
 export function SettingsModal() {
-  const s = { ...DEFAULT_SETTINGS, ...(useSlice('settings') || {}) };
-  const auth = { ...DEFAULT_AUTH, ...(useSlice('auth') || {}) };
-  const lan = useSlice('lanSync') || {};
+  const active = useSlice('panel') === 'settings';
+  const s = { ...DEFAULT_SETTINGS, ...(useSlice('settings', active) || {}) };
+  const auth = { ...DEFAULT_AUTH, ...(useSlice('auth', active) || {}) };
+  const lan = useSlice('lanSync', active) || {};
   const A = () => window.biuActions;
   const profileHost = useRef(null);
   const cloudHost = useRef(null);
+  const cloudController = useRef(null);
   const updateHost = useRef(null);
-  useEffect(() => window.BiuAppUpdates?.mount(updateHost.current), []);
-  useEffect(() => window.BiuVideoCloud?.mount(cloudHost.current), []);
-  useEffect(() => window.biuProfiles?.mount(profileHost.current), [auth.mid, auth.isLogin]);
+  useEffect(() => {
+    if (active) return window.BiuAppUpdates?.mount(updateHost.current);
+  }, [active]);
+  useLayoutEffect(() => {
+    const cleanup = window.BiuVideoCloud?.mount(cloudHost.current, { active: false });
+    cloudController.current = cleanup;
+    return () => { cleanup?.(); cloudController.current = null; };
+  }, []);
+  useLayoutEffect(() => { cloudController.current?.setActive?.(active); }, [active]);
+  useEffect(() => {
+    if (active) return window.biuProfiles?.mount(profileHost.current);
+  }, [active, auth.mid, auth.isLogin]);
   return (
     <div className="modal-mask" onClick={(e) => { if (e.target === e.currentTarget) window.biuUi?.closePanel(); }}>
       <div className="modal settings-modal" role="dialog" aria-modal="true" aria-labelledby="settingsTitle">
@@ -35,7 +46,7 @@ export function SettingsModal() {
           )}
           {auth.isLogin && (
             <div className="mr auth-user" id="authLoggedIn">
-              <img id="authFace" alt="" src={auth.face || ''} />
+              {auth.face ? <img id="authFace" alt="" src={auth.face} /> : null}
               <b id="authName">{auth.uname || '已登录'}</b>
               <button className="auth-logout" id="btnLogout" onClick={() => A().logout()}>退出</button>
             </div>
@@ -90,7 +101,7 @@ export function SettingsModal() {
           <div className="ml"><b>局域网自动同步</b><small>默认开启。在同一 Wi-Fi 打开两端，登录相同账号后自动同步我喜欢、自建歌单、推荐画像及云同步密钥。</small>
             <small role="status">{lan.error || (lan.enabled === false ? '自动同步已关闭'
               : !lan.signedIn ? '登录后自动连接同一 Wi-Fi 内的同账号设备'
-              : lan.connected && lan.lastSync ? `已同步 · ${lan.counts.likes} 首喜欢 · ${lan.counts.playlists} 个歌单 · ${lan.counts.profiles || 0} 份画像`
+              : lan.connected && lan.lastSync ? `已同步 · ${lan.counts?.likes ?? 0} 首喜欢 · ${lan.counts?.library ?? 0} 首音乐库 · ${lan.counts?.playlists ?? 0} 个歌单 · ${lan.counts?.profiles || 0} 份画像`
               : '正在等待同一 Wi-Fi 内的同账号设备，打开手机 App 即可同步')}</small>
           </div>
           <div className="mr"><button className={`switch${lan.enabled === false ? ' off' : ''}`} type="button" role="switch"

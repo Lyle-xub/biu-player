@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useSyncExternalStore } from 'react';
 import AsyncStorage from './largeStorage';
 import * as client from '../api/client';
-import { usePlaylists } from './playlists';
+import { peekPlaylists, subscribePlaylists } from './playlists';
 import { accountKey } from './accountStorage';
 import { createManager } from '../../../renderer/recommendation-profile';
 import { backgroundCompute } from '../performance/backgroundCompute';
@@ -10,11 +10,13 @@ import { beginRecommendation } from '../updates/networkGate';
 export default function useRecommendationProfile(
   account, likes, libraryReady, storageName = 'biu.recommendation-profiles',
 ) {
-  const playlists = usePlaylists();
   const scope = account?.isLogin && account.mid ? String(account.mid) : '';
-  const source = useMemo(() => ({ current: likes, playlists }), [scope]);
+  const source = useMemo(() => ({ current: likes, playlists: peekPlaylists() }), [scope]);
   source.current = likes;
-  source.playlists = playlists;
+  useEffect(() => {
+    source.playlists = peekPlaylists();
+    return subscribePlaylists((next) => { source.playlists = next; });
+  }, [source]);
   const manager = useMemo(() => {
     const key = accountKey(storageName, scope);
     return createManager({

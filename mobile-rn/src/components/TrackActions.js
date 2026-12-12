@@ -12,7 +12,7 @@ import { IconBack, IconCheck, IconChevronDown, IconChevronRight, IconHeart, Icon
 import { colors } from '../theme';
 
 export function useTrackActions(source, playlistId) {
-  const context = usePlayer();
+  const context = usePlayer(['account', 'removeCollectionTrack']);
   const scope = context.account?.isLogin ? String(context.account.mid) : '';
   const latestScope = useRef(scope); latestScope.current = scope;
   const [track, setTrack] = useState(null), [error, setError] = useState('');
@@ -35,7 +35,7 @@ export function useTrackActions(source, playlistId) {
 }
 
 function TrackActionsSheet({ track, source, playlistId, removeTrack, onClose }) {
-  const context = usePlayer();
+  const context = usePlayer(['account', 'isLiked', 'isInLibrary', 'toggleLike', 'toggleLibrary']);
   const [mode, setMode] = useState('menu'), [busy, setBusy] = useState(false), [error, setError] = useState('');
   const [folders, setFolders] = useState([]), [loading, setLoading] = useState(false), [retry, setRetry] = useState(0);
   const live = useRef(true), locked = useRef(false);
@@ -59,7 +59,9 @@ function TrackActionsSheet({ track, source, playlistId, removeTrack, onClose }) 
     return () => { current = false; };
   }, [mode, context.account?.isLogin, context.account?.mid, retry]);
   const pickPlaylist = async (playlist) => {
+    if (locked.current) return null;
     check();
+    locked.current = true;
     setBusy(true);
     try {
       if (mode === 'move' && source === 'playlist') {
@@ -70,7 +72,7 @@ function TrackActionsSheet({ track, source, playlistId, removeTrack, onClose }) 
         if (mode === 'move') { check(); await removeTrack(track); }
       }
       return 'added';
-    } finally { if (live.current) setBusy(false); }
+    } finally { locked.current = false; if (live.current) setBusy(false); }
   };
   const favorite = (folder) => run(async () => {
     const aid = Number(track.aid) || Number((await bili.view(track.parentBvid || track.bvid)).aid);
@@ -78,7 +80,7 @@ function TrackActionsSheet({ track, source, playlistId, removeTrack, onClose }) 
     if (!aid) throw new Error('无法获取视频信息');
     await bili.favDeal(aid, [folder.id]);
   });
-  const item = (label, action, Icon, { disabled = false, danger = false, detail, accessibilityLabel = label } = {}) => <TouchableOpacity key={label} accessibilityRole="button"
+  const item = (label, action, Icon, { disabled = false, danger = false, detail, accessibilityLabel = label, key = label } = {}) => <TouchableOpacity key={key} accessibilityRole="button"
     accessibilityLabel={accessibilityLabel} accessibilityState={{ disabled: busy || disabled }} disabled={busy || disabled} onPress={action}
     activeOpacity={0.6} style={[styles.item, (busy || disabled) && styles.disabled]}>
     <View style={[styles.icon, danger && styles.dangerIcon]}><Icon size={20} color={danger ? colors.danger : colors.text2} /></View>
@@ -86,7 +88,7 @@ function TrackActionsSheet({ track, source, playlistId, removeTrack, onClose }) 
       {detail ? <Text style={styles.detail}>{detail}</Text> : null}</View>
     {!danger ? <IconChevronRight size={16} color={colors.text3} /> : null}
   </TouchableOpacity>;
-  const quickAction = (label, action, Icon, selected, disabled = false) => <TouchableOpacity accessibilityRole="button"
+  const quickAction = (label, action, Icon, selected, disabled = false) => <TouchableOpacity key={label} accessibilityRole="button"
     accessibilityLabel={label} accessibilityState={{ disabled: busy || disabled, selected }} disabled={busy || disabled}
     onPress={action} activeOpacity={0.6} style={[styles.quickAction, selected && styles.selected, busy && styles.disabled]}>
     <Icon size={23} color={selected ? colors.accent : colors.text2} filled={selected} />
@@ -135,8 +137,11 @@ function TrackActionsSheet({ track, source, playlistId, removeTrack, onClose }) 
             {item(source === 'library' && liked ? '删除并取消喜欢' : '从当前列表删除', () => run(() => removeTrack(track)), IconTrash, { danger: true })}
           </View>
         </> : <>
-          <SheetContent loading={loading} minHeight={240}><View style={folders.length ? styles.group : undefined}>{folders.map((folder) => item(folder.title, () => favorite(folder), IconStar,
-              { accessibilityLabel: `加入「${folder.title}」`, detail: Number.isFinite(folder.media_count) ? `${folder.media_count} 个视频` : undefined }))}</View></SheetContent>
+          <SheetContent loading={loading} minHeight={240}><View style={folders.length ? styles.group : undefined}>{folders.map((folder) => {
+            const count = Number.isFinite(folder.count) ? folder.count : folder.media_count;
+            return item(folder.title, () => favorite(folder), IconStar,
+              { key: String(folder.id), accessibilityLabel: `加入「${folder.title}」`, detail: Number.isFinite(count) ? `${count} 个视频` : undefined });
+          })}</View></SheetContent>
           {!loading && !error && !folders.length ? <Text style={styles.empty}>暂无收藏夹，请先在 B 站创建</Text> : null}
           {error && context.account?.isLogin ? item('重新加载收藏夹', () => setRetry((n) => n + 1), IconStar) : null}
         </>}

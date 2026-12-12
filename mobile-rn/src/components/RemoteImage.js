@@ -1,4 +1,4 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { StyleSheet, View } from 'react-native';
 import { Image } from 'expo-image';
 import { imageHeaders } from '../api/client';
@@ -24,35 +24,41 @@ export function optimizedImageUri(value, width, height, attempt = 0) {
   }
 }
 
-export default function RemoteImage({ uri, width, height, style, fallback = null, cachePolicy = 'disk', ...props }) {
-  const [attempt, setAttempt] = useState(0);
-  const [failed, setFailed] = useState(false);
+const RemoteImage = React.memo(function RemoteImage({ uri, width, height, style, fallback = null, cachePolicy = 'disk', ...props }) {
+  const [state, setState] = useState({ uri, attempt: 0, failed: false });
   const timer = useRef(null);
+  const attempt = state.uri === uri ? state.attempt : 0;
+  const failed = state.uri === uri ? state.failed : false;
 
   useEffect(() => {
     clearTimeout(timer.current);
-    setAttempt(0);
-    setFailed(false);
+    setState((prev) => (prev.uri === uri && prev.attempt === 0 && !prev.failed ? prev : { uri, attempt: 0, failed: false }));
     return () => clearTimeout(timer.current);
   }, [uri]);
 
-  const retry = () => {
+  const retry = useCallback(() => {
     if (attempt >= RETRY_DELAYS.length) {
-      setFailed(true);
+      setState({ uri, attempt, failed: true });
       return;
     }
     clearTimeout(timer.current);
-    timer.current = setTimeout(() => setAttempt((value) => value + 1), RETRY_DELAYS[attempt]);
-  };
+    timer.current = setTimeout(() => {
+      setState((prev) => (prev.uri === uri ? { uri, attempt: prev.attempt + 1, failed: false } : prev));
+    }, RETRY_DELAYS[attempt]);
+  }, [attempt, uri]);
+
+  const source = useMemo(() => (
+    uri ? { uri: optimizedImageUri(uri, width, height, attempt), headers: imageHeaders() } : null
+  ), [uri, width, height, attempt]);
 
   return (
     <View style={[styles.frame, style]}>
       {fallback}
-      {uri && !failed ? (
+      {source && !failed ? (
         <Image
           {...props}
-          key={`${uri}:${attempt}`}
-          source={{ uri: optimizedImageUri(uri, width, height, attempt), headers: imageHeaders() }}
+          key={attempt ? String(attempt) : 'img'}
+          source={source}
           style={StyleSheet.absoluteFill}
           contentFit={props.contentFit || 'cover'}
           cachePolicy={cachePolicy}
@@ -63,7 +69,9 @@ export default function RemoteImage({ uri, width, height, style, fallback = null
       ) : null}
     </View>
   );
-}
+});
+
+export default RemoteImage;
 
 const styles = StyleSheet.create({
   frame: { overflow: 'hidden' },

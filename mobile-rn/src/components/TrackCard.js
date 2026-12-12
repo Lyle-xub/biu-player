@@ -8,7 +8,7 @@ import RemoteImage from './RemoteImage';
 import { TrackTitle, TrackArtist } from './TrackAttribution';
 import { useTrackSource } from '../player/trackSource';
 
-export default function TrackCard({ track: originalTrack, onPress, onPressUp }) {
+const TrackCard = React.memo(function TrackCard({ track: originalTrack, onPress, onPressUp }) {
   const track = useTrackSource(originalTrack);
   const play = track.stat && track.stat.view;
   return (
@@ -35,7 +35,9 @@ export default function TrackCard({ track: originalTrack, onPress, onPressUp }) 
       ) : null}
     </Pressable>
   );
-}
+});
+
+export default TrackCard;
 
 const styles = StyleSheet.create({
   card: {

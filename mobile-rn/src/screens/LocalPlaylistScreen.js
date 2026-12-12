@@ -17,7 +17,7 @@ import { IconBack, IconCheck, IconEdit, IconPlay, IconReorder, IconTrash } from 
 export default function LocalPlaylistScreen({ navigation, route }) {
   const { id } = route.params || {};
   const playlists = usePlaylists();
-  const { playQueue, current, resolveTrackUp } = usePlayer();
+  const { playQueue, current, resolveTrackUp } = usePlayer(['playQueue', 'current', 'resolveTrackUp']);
   const trackActions = useTrackActions('playlist', id);
   const openUp = (track) => openTrackUp(navigation, track, resolveTrackUp);
   const insets = useSafeAreaInsets();

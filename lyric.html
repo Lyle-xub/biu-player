@@ -120,18 +120,24 @@
     // 播放时钟：主窗 150ms 对齐一次，帧间本地插值，暂停即冻结
     let clock = { time: 0, playing: false, at: performance.now() };
     let accent = [255, 255, 255];
+    let accentKey = '255,255,255';
     let lineKey = '';
     let lineEnd = 0;
-    let tokenStates = []; // { text, t0, t1, el, base, fill, offsets, count, edge, fontPx }
+    let maxTailEnd = 0;
+    let swapTimer = null;
+    let tokenStates = []; // { t0, t1, duration, peak, tailEnd, el, base, fill, offsets, full, count, edge, r1, r2, passed, shadow, sweepKey, fillKey }
 
     const mediaTime = () => clock.playing
       ? clock.time + (performance.now() - clock.at) / 1000 : clock.time;
 
     function renderLine(p) {
-      lineEnd = p.to || 0;
+      if (swapTimer) { clearTimeout(swapTimer); swapTimer = null; }
       curEl.classList.add('swap');
-      setTimeout(() => {
+      swapTimer = setTimeout(() => {
+        swapTimer = null;
         tokenStates = [];
+        lineEnd = p.to || 0;
+        maxTailEnd = 0;
         if (!p.text) {
           curEl.classList.remove('interlude');
           curEl.textContent = '♪';
@@ -139,115 +145,165 @@
           return;
         }
         curEl.classList.toggle('interlude', !!p.interlude);
-        curEl.innerHTML = (p.tokens || []).map((tk) => tk.timed
+        const tokens = Array.isArray(p.tokens) && p.tokens.length ? p.tokens : null;
+        curEl.innerHTML = tokens ? tokens.map((tk) => tk.timed
           ? `<span class="lw"><span class="lw-base">${esc(tk.text)}</span><span class="lw-sweep" aria-hidden="true"><span class="lw-fill">${esc(tk.text)}</span></span></span>`
-          : `<span class="lws">${esc(tk.text)}</span>`).join('');
-        // 测量字素累计宽度，扫光前沿在词内按字素时间插值
-        const cs = getComputedStyle(curEl);
-        const fontPx = parseFloat(cs.fontSize) || 24;
-        const edge = Math.max(6, Math.min(16, fontPx * .45));
-        measureCtx.font = `${cs.fontWeight} ${fontPx}px ${cs.fontFamily}`;
-        const wordEls = [...curEl.querySelectorAll('.lw')];
-        let wi = 0;
-        (p.tokens || []).forEach((tk) => {
-          if (!tk.timed) return;
-          const el = wordEls[wi++];
-          if (!el) return;
-          const gs = graphemes(tk.text);
-          const offsets = [0];
-          for (let k = 1; k <= gs.length; k++) {
-            offsets.push(measureCtx.measureText(gs.slice(0, k).join('')).width);
+          : `<span class="lws">${esc(tk.text)}</span>`).join('') : esc(p.text);
+        if (tokens) {
+          // 测量字素累计宽度，扫光前沿在词内按字素时间插值
+          const cs = getComputedStyle(curEl);
+          const fontPx = parseFloat(cs.fontSize) || 24;
+          const edge = Math.max(6, Math.min(16, fontPx * .45));
+          const r1 = Math.round(fontPx * GLOW_R1);
+          const r2 = Math.round(fontPx * GLOW_R2);
+          measureCtx.font = `${cs.fontWeight} ${fontPx}px ${cs.fontFamily}`;
+          if ('letterSpacing' in measureCtx) measureCtx.letterSpacing = cs.letterSpacing || '0px';
+          const wordEls = curEl.querySelectorAll('.lw');
+          let wi = 0;
+          for (let i = 0; i < tokens.length; i++) {
+            const tk = tokens[i];
+            if (!tk.timed) continue;
+            const el = wordEls[wi++];
+            if (!el) continue;
+            const gs = graphemes(tk.text);
+            const offsets = [0];
+            let prefix = '';
+            for (let k = 0; k < gs.length; k++) {
+              prefix += gs[k];
+              offsets.push(measureCtx.measureText(prefix).width);
+            }
+            const duration = Math.max(.001, tk.t1 - tk.t0);
+            const peak = tk.t0 + duration * GLOW_RISE;
+            const tailEnd = Math.max(lineEnd, tk.t1 + GLOW_TAIL);
+            if (tailEnd > maxTailEnd) maxTailEnd = tailEnd;
+            tokenStates.push({
+              t0: tk.t0, t1: tk.t1, duration, peak, tailEnd,
+              el, base: el.querySelector('.lw-base'), fill: el.querySelector('.lw-fill'),
+              offsets, full: offsets[offsets.length - 1] || 0, count: gs.length, edge, r1, r2,
+              passed: false, shadow: '', sweepKey: '', fillKey: '',
+            });
           }
-          tokenStates.push({
-            t0: tk.t0, t1: tk.t1,
-            el, base: el.querySelector('.lw-base'), fill: el.querySelector('.lw-fill'),
-            offsets, count: gs.length, edge, fontPx,
-          });
-        });
+        }
         curEl.classList.remove('swap');
-        if (!clock.playing && tokenStates.length) paint(); // 暂停中换行：静态渲染一帧
+        if (tokenStates.length) {
+          if (clock.playing) ensureLoop();
+          else paint(); // 暂停中换行：静态渲染一帧
+        }
       }, 150);
     }
 
     window.lyricApi.onLine((p) => {
       if (!p) return;
       clock = { time: p.time || 0, playing: !!p.playing, at: performance.now() };
-      if (clock.playing) ensureLoop(); // 暂停时由 frame 自行停表，恢复播放时重新启动
-      if (p.tick) return; // 纯时钟对齐，不换行
-      if (Array.isArray(p.accent)) {
-        accent = p.accent;
-        curEl.style.setProperty('--desk-accent', `rgb(${accent.map(Math.round).join(',')})`);
+      let accentChanged = false;
+      if (Array.isArray(p.accent) && p.accent.length >= 3) {
+        const nextAccent = [Math.round(p.accent[0]), Math.round(p.accent[1]), Math.round(p.accent[2])];
+        const nextKey = `${nextAccent[0]},${nextAccent[1]},${nextAccent[2]}`;
+        if (nextKey !== accentKey) {
+          accent = nextAccent;
+          accentKey = nextKey;
+          accentChanged = true;
+          curEl.style.setProperty('--desk-accent', `rgb(${nextKey})`);
+          for (let i = 0; i < tokenStates.length; i++) {
+            tokenStates[i].shadow = '';
+            tokenStates[i].fillKey = '';
+          }
+        }
+      }
+      if (p.tick) {
+        if (clock.playing) ensureLoop();
+        else if (tokenStates.length) paint();
+        return;
       }
       const key = (p.interlude ? '~' : '') + (p.text || '') + '@' + (p.from || 0);
-      if (key === lineKey) return;
+      if (key === lineKey) {
+        if (clock.playing) ensureLoop();
+        else if (accentChanged && tokenStates.length) paint();
+        return;
+      }
       lineKey = key;
       renderLine(p);
+      if (clock.playing) ensureLoop();
     });
 
     /* 逐帧扫光：mask 前沿 + 词发光 + 填充渐变，算法与主窗 updateMonetLineWords 一致 */
     function paint() {
       const t = mediaTime();
-      for (const tk of tokenStates) {
+      for (let i = 0; i < tokenStates.length; i++) {
+        const tk = tokenStates[i];
         const wordPassed = t > tk.t1;
         const wordActive = t >= tk.t0 && !wordPassed;
-        tk.el.classList.toggle('w-passed', wordPassed);
+        if (tk.passed !== wordPassed) {
+          tk.passed = wordPassed;
+          tk.el.classList.toggle('w-passed', wordPassed);
+        }
 
         // 发光：唱词期间 smoothstep 爬升，过峰后驻留衰减
         let intensity = 0;
-        if (t > tk.t0) {
-          const wd = Math.max(.001, tk.t1 - tk.t0);
-          const peak = tk.t0 + wd * GLOW_RISE;
-          if (t <= peak) intensity = smooth((t - tk.t0) / (wd * GLOW_RISE));
-          else {
-            const tailEnd = Math.max(lineEnd, tk.t1 + GLOW_TAIL);
-            intensity = smooth(1 - (t - peak) / Math.max(.18, tailEnd - peak));
-          }
+        if (t > tk.t0 && t < tk.tailEnd) {
+          if (t <= tk.peak) intensity = smooth((t - tk.t0) / (tk.duration * GLOW_RISE));
+          else intensity = smooth(1 - (t - tk.peak) / Math.max(.18, tk.tailEnd - tk.peak));
         }
-        if (intensity > 0) {
-          const r1 = Math.round(tk.fontPx * GLOW_R1);
-          const r2 = Math.round(tk.fontPx * GLOW_R2);
-          const glow = mixRgb([255, 255, 255], accent, intensity, intensity * GLOW_MAX_ALPHA);
-          tk.base.style.textShadow = `${OUTLINE}, 0 0 ${r1}px ${glow}, 0 0 ${r2}px ${glow}`;
-        } else {
-          tk.base.style.textShadow = OUTLINE;
+        const shadow = intensity > 0.002
+          ? (() => {
+              const glow = mixRgb([255, 255, 255], accent, intensity, Math.round(intensity * GLOW_MAX_ALPHA * 100) / 100);
+              return `${OUTLINE}, 0 0 ${tk.r1}px ${glow}, 0 0 ${tk.r2}px ${glow}`;
+            })()
+          : OUTLINE;
+        if (tk.shadow !== shadow) {
+          tk.shadow = shadow;
+          tk.base.style.textShadow = shadow;
         }
 
         // 扫光 mask：实芯 → 0.92 羽化 → 透明
-        const full = tk.offsets[tk.offsets.length - 1] || 0;
+        const full = tk.full;
         let filled = 0;
         if (t >= tk.t1) filled = full;
         else if (t > tk.t0) {
-          const progress = (t - tk.t0) / Math.max(.001, tk.t1 - tk.t0);
+          const progress = (t - tk.t0) / tk.duration;
           const floatIndex = progress * tk.count;
           const whole = Math.floor(floatIndex);
           const frac = floatIndex - whole;
-          const startW = tk.offsets[Math.min(whole, tk.offsets.length - 1)] || 0;
-          const endW = tk.offsets[Math.min(whole + 1, tk.offsets.length - 1)] || startW;
+          const lastIdx = tk.offsets.length - 1;
+          const startW = tk.offsets[whole < lastIdx ? whole : lastIdx] || 0;
+          const endW = tk.offsets[whole + 1 < lastIdx ? whole + 1 : lastIdx] || startW;
           filled = startW + (endW - startW) * frac;
         }
         const sweepEnd = full > 0 ? filled + tk.edge * Math.min(1, Math.max(0, filled / full)) : 0;
-        tk.el.style.setProperty('--w-solid', `${Math.max(sweepEnd - tk.edge, 0).toFixed(2)}px`);
-        tk.el.style.setProperty('--w-feather', `${Math.max(sweepEnd - tk.edge * .55, 0).toFixed(2)}px`);
-        tk.el.style.setProperty('--w-sweep', `${sweepEnd.toFixed(2)}px`);
+        const sweepVal = Math.round(sweepEnd * 100) / 100;
+        const sweepKey = String(sweepVal);
+        if (tk.sweepKey !== sweepKey) {
+          tk.sweepKey = sweepKey;
+          tk.el.style.setProperty('--w-solid', `${Math.max(sweepVal - tk.edge, 0).toFixed(2)}px`);
+          tk.el.style.setProperty('--w-feather', `${Math.max(sweepVal - tk.edge * .55, 0).toFixed(2)}px`);
+          tk.el.style.setProperty('--w-sweep', `${sweepVal.toFixed(2)}px`);
+        }
 
         // 填充渐变随进度从基色混入高亮色
-        const progress = wordPassed ? 1 : wordActive
-          ? (t - tk.t0) / Math.max(.001, tk.t1 - tk.t0) : 0;
-        const alpha = Math.min(1, BASE_ALPHA + (0.98 - BASE_ALPHA) * progress);
-        tk.fill.style.backgroundImage = `linear-gradient(90deg, ${mixRgb([255,255,255], accent, progress, alpha)} 0%, ${mixRgb([255,255,255], accent, progress, .92 * alpha)} 68%, ${mixRgb([255,255,255], accent, progress, .72 * alpha)} 100%)`;
+        const progress = wordPassed ? 1 : wordActive ? (t - tk.t0) / tk.duration : 0;
+        const pKey = Math.round(progress * 200);
+        const fillKey = `${pKey}:${accentKey}`;
+        if (tk.fillKey !== fillKey) {
+          tk.fillKey = fillKey;
+          const alpha = Math.min(1, BASE_ALPHA + (0.98 - BASE_ALPHA) * progress);
+          tk.fill.style.backgroundImage = `linear-gradient(90deg, ${mixRgb([255,255,255], accent, progress, alpha)} 0%, ${mixRgb([255,255,255], accent, progress, .92 * alpha)} 68%, ${mixRgb([255,255,255], accent, progress, .72 * alpha)} 100%)`;
+        }
       }
+      return t;
     }
 
-    // 只在播放中跑 rAF；暂停时渲染最后一帧静态画面后停表，避免 60fps 空转烧 CPU/GPU
+    // 只在播放中且当前行存在未衰减完的词级动画时跑 rAF，避免空转烧 CPU/GPU
     let rafRunning = false;
     function ensureLoop() {
-      if (rafRunning || !clock.playing) return;
+      if (rafRunning || !clock.playing || !tokenStates.length) return;
+      if (maxTailEnd > 0 && mediaTime() > maxTailEnd + 0.05) return;
       rafRunning = true;
       requestAnimationFrame(frame);
     }
     function frame() {
-      paint();
-      if (clock.playing) requestAnimationFrame(frame);
+      if (!tokenStates.length) { rafRunning = false; return; }
+      const t = paint();
+      if (clock.playing && (maxTailEnd <= 0 || t <= maxTailEnd + 0.05)) requestAnimationFrame(frame);
       else rafRunning = false;
     }
 

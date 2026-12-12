@@ -28,13 +28,20 @@ function createAppUpdates({ app, updater, read, write, notify, beforeInstall, pr
     autoDownload: saved.autoDownload !== false, phase: 'idle', version: '', progress: 0,
     checkedAt: 0, message: '', supported: app.isPackaged && ['darwin', 'win32'].includes(platform) };
   let checking, downloading, attemptedAt = 0, recommendationRequests = 0;
-  let pendingCheck = false, pendingDownload = false;
+  let pendingCheck = false, pendingDownload = false, installing = false;
+  const reportedErrors = new WeakSet();
   const emit = patch => { state = { ...state, ...patch }; notify({ ...state }); return { ...state }; };
-  const fail = error => emit({ phase: 'error', errorCode: error?.code || '', message:
-    error?.code === 'ENOENT' ? '更新配置缺失，请安装完整的官方安装包'
-    : error?.code === 'ERR_UPDATER_CHANNEL_FILE_NOT_FOUND' ? '最新发布暂未提供当前平台的更新文件，请稍后重试'
-    : error?.code === 'ERR_UPDATER_ZIP_FILE_NOT_FOUND' ? '最新发布没有适合此 Mac 架构的更新包'
-    : '更新暂时不可用，请检查网络后重试' });
+  const fail = error => {
+    if (error && typeof error === 'object') {
+      if (reportedErrors.has(error)) return { ...state };
+      reportedErrors.add(error);
+    }
+    return emit({ phase: 'error', errorCode: error?.code || '', message:
+      error?.code === 'ENOENT' ? '更新配置缺失，请安装完整的官方安装包'
+      : error?.code === 'ERR_UPDATER_CHANNEL_FILE_NOT_FOUND' ? '最新发布暂未提供当前平台的更新文件，请稍后重试'
+      : error?.code === 'ERR_UPDATER_ZIP_FILE_NOT_FOUND' ? '最新发布没有适合此 Mac 架构的更新包'
+      : '更新暂时不可用，请检查网络后重试' });
+  };
   updater.autoDownload = false;
   updater.autoInstallOnAppQuit = state.autoDownload;
   updater.allowPrerelease = false;
@@ -49,10 +56,14 @@ function createAppUpdates({ app, updater, read, write, notify, beforeInstall, pr
     }
   });
   updater.on('update-not-available', () => emit({ phase: 'current', version: '', message: '已是最新版本' }));
-  updater.on('download-progress', p => emit({ phase: 'downloading', progress: Math.max(0, Math.min(100, p.percent)), message: '正在下载更新' }));
+  updater.on('download-progress', p => {
+    const percent = Number.isFinite(p?.percent) ? Math.max(0, Math.min(100, Math.round(p.percent))) : state.progress;
+    if (state.phase === 'downloading' && state.progress === percent) return;
+    emit({ phase: 'downloading', progress: percent, message: '正在下载更新' });
+  });
   updater.on('update-downloaded', info => emit({ phase: 'ready', version: info.version, progress: 100, message: '更新已准备好，可重启安装' }));
   async function check(manual = false) {
-    if (!state.supported) return emit({ message: '开发预览不安装更新，请使用正式安装包' });
+    if (!state.supported) return manual ? emit({ message: '开发预览不安装更新，请使用正式安装包' }) : state;
     if (checking || ['downloading', 'ready'].includes(state.phase)) return state;
     if (!manual && recommendationRequests) { pendingCheck = true; return state; }
     if (!manual && (!state.enabled || Date.now() - attemptedAt < INTERVAL)) return state;
@@ -60,7 +71,10 @@ function createAppUpdates({ app, updater, read, write, notify, beforeInstall, pr
     attemptedAt = Date.now();
     emit({ phase: 'checking', errorCode: '', message: '正在检查更新' });
     checking = Promise.resolve().then(() => { prepare(); return updater.checkForUpdates(); })
-      .then(() => emit({ checkedAt: Date.now() })).catch(fail).finally(() => { checking = null; });
+      .then(() => emit(state.phase === 'checking'
+        ? { phase: 'idle', checkedAt: Date.now(), message: '' }
+        : { checkedAt: Date.now() }))
+      .catch(fail).finally(() => { checking = null; });
     await checking;
     return state;
   }
@@ -103,7 +117,8 @@ function createAppUpdates({ app, updater, read, write, notify, beforeInstall, pr
   app.once('will-quit', () => { clearTimeout(startup); clearInterval(timer); app.removeListener('browser-window-focus', resume); });
   return { status: () => ({ ...state }), check, download, configure, activity,
     install() {
-      if (state.phase !== 'ready') return state;
+      if (installing || state.phase !== 'ready') return state;
+      installing = true;
       beforeInstall();
       updater.quitAndInstall(false, true);
       return state;

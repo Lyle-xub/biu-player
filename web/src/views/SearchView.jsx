@@ -7,8 +7,10 @@ import { VCard } from './VCard.jsx';
  * controller 只 publish('search', ...) / publish('follows', ...)。
  * 筛选条 / 搜索框 / 翻页按钮的点击绑定仍在 controller init（id 不变）。 */
 export function SearchResults() {
-  const data = useSlice('search');
-  const follows = useSlice('follows') || {};
+  const view = useSlice('view');
+  const active = !view || view === 'search';
+  const data = useSlice('search', active);
+  const follows = useSlice('follows', active) || {};
   const A = window.biuActions;
   const kw = data ? data.kw : '';
   const videos = data ? data.videos : null;

@@ -4,7 +4,7 @@ import Swipeable from 'react-native-gesture-handler/ReanimatedSwipeable';
 import TrackRow from './TrackRow';
 import { colors } from '../theme';
 
-export default function CollectionTrackRow({ onRemove, onMenu, disabled = false, ...props }) {
+const CollectionTrackRow = React.memo(function CollectionTrackRow({ onRemove, onMenu, disabled = false, ...props }) {
   const swipe = useRef(null), locked = useRef(false);
   const [busy, setBusy] = useState(false);
   const remove = async () => {
@@ -20,7 +20,9 @@ export default function CollectionTrackRow({ onRemove, onMenu, disabled = false,
       disabled={busy || disabled} onPress={remove} style={styles.remove}><Text style={styles.label}>{busy ? '处理中' : '删除'}</Text></TouchableOpacity>}>
     <View style={styles.row}><TrackRow {...props} onLongPress={disabled ? props.onLongPress : menu} /></View>
   </Swipeable>;
-}
+});
+
+export default CollectionTrackRow;
 const styles = StyleSheet.create({
   row: { backgroundColor: colors.bgSoft },
   remove: { width: 80, alignItems: 'center', justifyContent: 'center', backgroundColor: colors.danger },

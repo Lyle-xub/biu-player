@@ -13,12 +13,14 @@ async function audioBytes(progress) {
   const { size } = await rpc('download');
   if (token !== operation) throw new Error('已取消分析');
   const bytes = new Uint8Array(size);
-  for (let offset = 0; offset < size; offset += 384 * 1024) {
+  let offset = 0;
+  while (offset < size) {
     const chunk = fromBase64(await rpc('read', { offset }));
     if (token !== operation) throw new Error('已取消分析');
-    if (!chunk.length) throw new Error('音频缓存不完整，请重试');
+    if (!chunk.length || offset + chunk.length > size) throw new Error('音频缓存不完整，请重试');
     bytes.set(chunk, offset);
-    progress?.('download', Math.min(1, (offset + chunk.length) / size));
+    offset += chunk.length;
+    progress?.('download', Math.min(1, offset / size));
   }
   compressed = bytes;
   return bytes;
@@ -58,10 +60,22 @@ async function prepareWaveform(progress) {
     const length = Math.floor(end / 0.05);
     envelope = { e: Float32Array.from({ length }, (_, i) => counts[i] ? sums[i] / counts[i] : 0), hop: 0.05, total: end };
     const step = Math.max(1, Math.ceil(peaks.length / 20000));
-    const reduced = Array.from({ length: Math.ceil(peaks.length / step) }, (_, i) =>
-      Math.max(0, ...peaks.slice(i * step, (i + 1) * step).map((v) => v || 0)));
-    const max = Math.max(0.000001, ...reduced);
-    waveform = Float32Array.from(reduced, (value) => value / max);
+    const reducedLen = Math.ceil(peaks.length / step);
+    const reduced = new Float32Array(reducedLen);
+    let max = 0.000001;
+    for (let i = 0; i < reducedLen; i++) {
+      let peak = 0;
+      const start = i * step, stop = Math.min(peaks.length, start + step);
+      for (let j = start; j < stop; j++) {
+        const v = peaks[j] || 0;
+        if (v > peak) peak = v;
+      }
+      reduced[i] = peak;
+      if (peak > max) max = peak;
+    }
+    const invMax = 1 / max;
+    for (let i = 0; i < reducedLen; i++) reduced[i] *= invMax;
+    waveform = reduced;
     setWaveStatus('');
   })();
   try { await analysisTask; }
@@ -155,7 +169,9 @@ renderSplitList = function () {
 // Keep the desktop's manual editor but clamp committed boundaries to the real source.
 document.addEventListener('change', (event) => {
   if (!event.target.matches('.split-time')) return;
-  const row = event.target.closest('.split-row'), index = +row.dataset.si, segment = splitSegments[index];
+  const row = event.target.closest('.split-row');
+  const index = row ? +row.dataset.si : -1, segment = splitSegments[index];
+  if (!segment) return;
   const duration = splitSource?.duration || 0;
   const min = splitSegments[index - 1]?.to || 0, max = splitSegments[index + 1]?.from ?? duration;
   segment.from = Math.max(min, Math.min(segment.from, max - 0.1));
@@ -247,6 +263,7 @@ function setupMobileSplit() {
   $('splitWave').addEventListener('pointercancel', () => { splitWaveDrag = null; renderSplitList(); });
   $('splitAdd').addEventListener('click', () => {
     const segment = splitSegments.at(-1);
+    if (!segment || !splitSource) return;
     segment.to = Math.min(segment.to, splitSource.duration);
     if (segment.from >= segment.to) { splitSegments.pop(); toast('已到视频末尾，请在现有分段内分割或编辑时间'); }
     renderSplitList();

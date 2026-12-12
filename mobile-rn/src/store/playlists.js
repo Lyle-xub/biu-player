@@ -44,16 +44,22 @@ async function ensureLoaded() {
   return loading;
 }
 export const getPlaylists = ensureLoaded;
+export const peekPlaylists = () => cache || EMPTY_PLAYLISTS;
+export function subscribePlaylists(fn) {
+  listeners.add(fn);
+  ensureLoaded().then((value) => { if (listeners.has(fn)) fn(value); });
+  return () => { listeners.delete(fn); };
+}
 
 export async function setPlaylistScope(nextScope = '') {
   const next = String(nextScope || '');
   if (next === scope && cache) return cache;
   scope = next;
-  generation += 1;
+  const requestedGeneration = ++generation;
   cache = null;
   loading = null;
   const value = await ensureLoaded();
-  listeners.forEach((fn) => fn(value));
+  if (generation === requestedGeneration) listeners.forEach((fn) => fn(value));
   return value;
 }
 
@@ -92,10 +98,10 @@ const EMPTY_PLAYLISTS = [];
 export function usePlaylists({ withStatus = false } = {}) {
   const [list, setList] = useState(cache);
   useEffect(() => {
-    let mounted = true;
-    ensureLoaded().then((v) => { if (mounted) setList(v); });
-    const onChange = (v) => setList(v);
+    let mounted = true, updated = false;
+    const onChange = (v) => { updated = true; setList(v); };
     listeners.add(onChange);
+    ensureLoaded().then((v) => { if (mounted && !updated) setList(v); });
     return () => { mounted = false; listeners.delete(onChange); };
   }, []);
   return withStatus ? { playlists: list || EMPTY_PLAYLISTS, ready: list !== null } : list || EMPTY_PLAYLISTS;

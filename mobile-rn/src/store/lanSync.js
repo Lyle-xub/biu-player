@@ -93,7 +93,7 @@ export function startAutoSync({ scope, clientId, discovery, implementation = 'DN
           if (!baselines.has(peer.id)) {
             const raw = await storage.getItem(key);
             let value = null;
-            try { value = raw ? await backgroundCompute('libraryNormalize', await backgroundCompute('parse', raw)) : null; } catch { /* First exchange after a damaged snapshot. */ }
+            try { value = raw ? await backgroundCompute('libraryNormalizeRaw', raw) : null; } catch { /* First exchange after a damaged snapshot. */ }
             baselines.set(peer.id, value);
           }
           const remote = await lanRequest(peer, scope, 'status', null, signal);

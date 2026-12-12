@@ -43,6 +43,48 @@ import {
   IconPlaylist, IconPrev, IconQueue, IconRadio, IconShare, IconHeart, IconVideo,
 } from '../components/icons';
 
+function findActiveLine(lyrics, pos) {
+  let lo = 0, hi = lyrics.length - 1, ans = -1;
+  while (lo <= hi) {
+    const mid = (lo + hi) >> 1;
+    if (pos >= lyrics[mid].from) { ans = mid; lo = mid + 1; }
+    else hi = mid - 1;
+  }
+  return ans;
+}
+
+const PlayerProgressBar = React.memo(function PlayerProgressBar({ isLive, playing, seekRevision, onSeek }) {
+  const { position, duration } = usePlaybackProgress();
+  return <ProgressScrubber position={position} duration={duration}
+    isLive={isLive} playing={playing} seekRevision={seekRevision} onSeek={onSeek} />;
+});
+
+const PlayerLyricRail = React.memo(function PlayerLyricRail({
+  curKey, visible, effect, seekRevision, lyrics, lyricOffset, height, width, playing, isLive, onSeek,
+}) {
+  const { position } = usePlaybackProgress();
+  const lyricPosition = position + lyricOffset;
+  const activeLine = useMemo(
+    () => (!lyrics?.length || isLive ? -1 : findActiveLine(lyrics, lyricPosition)),
+    [lyricPosition, lyrics, isLive],
+  );
+  return (
+    <LyricsRail
+      key={curKey}
+      visible={visible}
+      effect={effect}
+      clockRevision={`${curKey}:${seekRevision}:${lyricOffset}`}
+      lines={lyrics}
+      activeIndex={activeLine}
+      height={height}
+      width={width}
+      position={lyricPosition}
+      playing={playing}
+      onSeek={onSeek}
+    />
+  );
+});
+
 export default function PlayerScreen({ navigation, route }) {
   const {
     current, isLive, playing, buffering, playError,
@@ -50,7 +92,6 @@ export default function PlayerScreen({ navigation, route }) {
     isInLibrary = () => false, toggleLibrary = () => {},
     player: mediaPlayer, lyricSettings, lyricEffect, seekRevision, resolveTrackUp, playVideoPart,
   } = usePlayer(['current', 'isLive', 'playing', 'buffering', 'playError', 'togglePlay', 'next', 'prev', 'seekTo', 'isLiked', 'toggleLike', 'isInLibrary', 'toggleLibrary', 'player', 'lyricSettings', 'lyricEffect', 'seekRevision', 'resolveTrackUp', 'playVideoPart']);
-  const { position, duration } = usePlaybackProgress();
   const openUp = (track) => openTrackUp(navigation, track, resolveTrackUp);
   const { width: winW, height: winH } = useWindowDimensions();
   const transition = useMediaTransition(navigation);
@@ -94,9 +135,8 @@ export default function PlayerScreen({ navigation, route }) {
   const lyricSetting = lyricSettings[curKey];
   // Never mount a new song's animation graph with the previous song's lyrics.
   const lyrics = lyricResult?.key === curKey && lyricResult?.cid === current?.cid
-    && lyricResult?.manualLines === lyricSetting?.lines ? lyricResult.lines : null;
+    && lyricResult?.manualLines === lyricSetting?.lines && lyricResult?.match === lyricSetting?.match ? lyricResult.lines : null;
   const lyricOffset = lyricSetting?.offset || 0;
-  const lyricPosition = position + lyricOffset;
   const showLyrics = () => { setMediaMode('lyrics'); setMode('lyrics'); };
   useEffect(() => {
     if (route.params?.showLyrics) {
@@ -141,23 +181,15 @@ export default function PlayerScreen({ navigation, route }) {
   useEffect(() => {
     let cancelled = false;
     const publish = lines => {
-      if (!cancelled) setLyricResult({ key: curKey, cid: current?.cid, manualLines: lyricSetting?.lines, lines });
+      if (!cancelled) setLyricResult({ key: curKey, cid: current?.cid, manualLines: lyricSetting?.lines, match: lyricSetting?.match, lines });
     };
     if (!current || current.isLive) publish([]);
     else loadTrackLyrics(current, lyricSetting).then(publish).catch(() => publish([]));
     return () => { cancelled = true; };
-  }, [curKey, current?.cid, lyricSetting?.lines]); // eslint-disable-line react-hooks/exhaustive-deps
+  }, [curKey, current?.cid, lyricSetting?.lines, lyricSetting?.match]); // eslint-disable-line react-hooks/exhaustive-deps
 
   // 直播没有歌词模式
   useEffect(() => { if (isLive) setMode('cover'); }, [isLive]);
-
-  // Derive in the same render as position so seeks never display the previous row first.
-  const activeLine = useMemo(() => {
-    if (!lyrics?.length || isLive) return -1;
-    let idx = -1;
-    for (let i = 0; i < lyrics.length && lyricPosition >= lyrics[i].from; i += 1) idx = i;
-    return idx;
-  }, [lyricPosition, lyrics, isLive]);
 
   const openVideo = () => {
     setSheet(null);
@@ -212,14 +244,14 @@ export default function PlayerScreen({ navigation, route }) {
     </View>
   );
 
-  const progressBar = <ProgressScrubber key={curKey} position={position} duration={duration}
-    isLive={isLive} playing={playing && !buffering} seekRevision={seekRevision} onSeek={seekTo} />;
+  const progressBar = <PlayerProgressBar key={curKey} isLive={isLive}
+    playing={playing && !buffering} seekRevision={seekRevision} onSeek={seekTo} />;
 
   return (
     <Animated.View style={[styles.viewport, transition.viewportStyle]} onLayout={transition.onLayout}>
       <Animated.View style={[styles.root, transition.style]}>
         {/* 模糊封面背景 + 暗化遮罩 */}
-        <RemoteImage uri={current && current.pic} width={720} height={1280}
+        <RemoteImage uri={current && current.pic} width={180} height={320}
           style={StyleSheet.absoluteFill} blurRadius={50} />
         <View style={[StyleSheet.absoluteFill, { backgroundColor: 'rgba(6,7,5,0.62)' }]} />
 
@@ -359,17 +391,17 @@ export default function PlayerScreen({ navigation, route }) {
                         })}
                       >
                         {lyrics && lyrics.length ? (
-                          <LyricsRail
-                            key={curKey}
+                          <PlayerLyricRail
+                            curKey={curKey}
                             visible={focused && mediaMode === 'lyrics' && lyricsReady}
                             effect={lyricEffect}
-                            clockRevision={`${curKey}:${seekRevision}:${lyricOffset}`}
-                            lines={lyrics}
-                            activeIndex={activeLine}
+                            seekRevision={seekRevision}
+                            lyrics={lyrics}
+                            lyricOffset={lyricOffset}
                             height={railSize.height}
                             width={railSize.width}
-                            position={lyricPosition}
                             playing={playing && !buffering && focused && mediaMode === 'lyrics' && lyricsReady}
+                            isLive={isLive}
                             onSeek={(line) => seekTo(line.from - lyricOffset)}
                           />
                         ) : (

@@ -7,6 +7,7 @@ const { normalize: normalizeProfile } = require('./renderer/recommendation-profi
 const { computeDesktopSync } = require('./renderer/desktop-sync-worker');
 
 const digest = (value) => crypto.createHash('md5').update(value).digest('hex');
+const MAX_SYNC_BYTES = 128 * 1024 * 1024;
 const revision = (library) => digest(JSON.stringify(normalize(library)));
 function createSyncLibraryReader(readStore) {
   // Main-process storage replaces bucket values; unrelated writes (including
@@ -20,7 +21,7 @@ function createSyncLibraryReader(readStore) {
     const previous = snapshots.get(scope);
     if (previous && previous.likes === likes && previous.library === library
       && previous.playlists === playlists && previous.profile === profile) return previous.value;
-    const recommendation = previous && previous.profile === profile ? previous.value.recommendation : normalizeProfile(profile);
+    const recommendation = previous && previous.profile === profile ? previous.value.recommendation : normalizeProfile(profile, false);
     const value = { version: 1, likes: likes || [], library: library || [], playlists: playlists || [], recommendation };
     snapshots.delete(scope);
     snapshots.set(scope, { likes, library, playlists, profile, value });
@@ -71,7 +72,21 @@ function advertiseBonjour(options, onError, Bonjour = require('bonjour-service')
   service.records = () => records().filter((record) => record.type !== 'A' || addresses.includes(record.data))
     .map(record => ['SRV', 'TXT', 'A', 'AAAA'].includes(record.type) ? { ...record, flush: true } : record);
   service.on('error', onError);
-  return () => service.stop(() => bonjour.destroy());
+  let stopped = false;
+  return () => {
+    if (stopped) return;
+    stopped = true;
+    let destroyed = false;
+    const destroy = () => {
+      if (destroyed) return;
+      destroyed = true;
+      clearTimeout(fallback);
+      try { bonjour.destroy(); } catch {}
+    };
+    const fallback = setTimeout(destroy, 500);
+    fallback.unref?.();
+    try { service.stop(destroy); } catch { destroy(); }
+  };
 }
 
 // The account tag matches local app accounts; it is not proof of Bilibili
@@ -91,11 +106,17 @@ function createLanSync({ readLibrary, writeLibrary, cloudKeyStatus, exchangeClou
     return job;
   }
   let session = null, server = null, unpublish = null, generation = 0;
-  let enabled = true, scope = '', error = '';
+  let enabled = true, scope = '', error = '', lastAnnounced = '';
   const status = () => ({ enabled, active: !!session, error, signedIn: !!scope,
     connected: !!session?.lastSync && Date.now() - session.lastSeen < 20000,
     lastSync: session?.lastSync || null, counts: session?.counts || null });
-  const announce = () => onStatus(status());
+  const announce = () => {
+    const next = status();
+    const serialized = JSON.stringify(next);
+    if (serialized === lastAnnounced) return;
+    lastAnnounced = serialized;
+    onStatus(next);
+  };
   function close() {
     generation += 1;
     unpublish?.(); unpublish = null;
@@ -120,8 +141,9 @@ function createLanSync({ readLibrary, writeLibrary, cloudKeyStatus, exchangeClou
     const keyPair = exchangeCloudKey && crypto.generateKeyPairSync('x25519');
     const publicKey = keyPair && Buffer.from(keyPair.publicKey.export({format:'jwk'}).x,'base64url').toString('hex');
     const envelope = { version: 2, account: current.scope, deviceId };
-    const send = (res, code, data) => {
-      res.writeHead(code, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' });
+    const send = (res, code, data, extraHeaders = null) => {
+      if (res.destroyed || res.writableEnded) return;
+      res.writeHead(code, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store', ...(extraHeaders || {}) });
       res.end(typeof data === 'string' ? data : JSON.stringify({ ...envelope, ...data }));
     };
     const nextServer = http.createServer(async (req, res) => {
@@ -145,8 +167,9 @@ function createLanSync({ readLibrary, writeLibrary, cloudKeyStatus, exchangeClou
         let length = 0; const chunks = [];
         for await (const chunk of req.iterator({ destroyOnReturn: false })) {
           length += chunk.length;
-          if (req.url === '/v2/cloud-key' && length > 16384) { req.resume(); return send(res, 413, {error:'密钥同步请求过大'}); }
-          if (req.url !== '/v2/sync' && length > 16384) { req.resume(); return send(res, 413, { error: '同步控制请求过大' }); }
+          if (req.url === '/v2/sync' && length > MAX_SYNC_BYTES) { req.resume(); return send(res, 413, { error: '同步数据过大' }, { Connection: 'close' }); }
+          if (req.url === '/v2/cloud-key' && length > 16384) { req.resume(); return send(res, 413, { error: '密钥同步请求过大' }, { Connection: 'close' }); }
+          if (req.url !== '/v2/sync' && length > 16384) { req.resume(); return send(res, 413, { error: '同步控制请求过大' }, { Connection: 'close' }); }
           chunks.push(chunk);
         }
         const bytes = Buffer.concat(chunks, length);
@@ -168,6 +191,7 @@ function createLanSync({ readLibrary, writeLibrary, cloudKeyStatus, exchangeClou
           try{recovery=JSON.parse(Buffer.concat([decipher.update(encrypted.subarray(0,-16)),decipher.final()]).toString('utf8'));}
           catch{return send(res,400,{error:'密钥同步校验失败'});}
           const result=await exchangeCloudKey(recovery,current.scope,()=>session===current && !res.destroyed);
+          if(res.destroyed)return;
           if(session!==current)return send(res,410,{error:'同步连接已关闭'});
           const nonce=crypto.randomBytes(12),cipher=crypto.createCipheriv('aes-256-gcm',key,nonce);
           cipher.setAAD(Buffer.from(context+':response'));
@@ -203,21 +227,35 @@ function createLanSync({ readLibrary, writeLibrary, cloudKeyStatus, exchangeClou
     server = nextServer;
     try {
       await new Promise((resolve, reject) => {
-        nextServer.once('error', reject);
+        const onError = (err) => { cleanup(); reject(err); };
+        const onClose = () => { cleanup(); resolve(); };
+        const onListen = () => { cleanup(); resolve(); };
+        const cleanup = () => {
+          nextServer.removeListener('error', onError);
+          nextServer.removeListener('close', onClose);
+          nextServer.removeListener('listening', onListen);
+        };
+        nextServer.once('error', onError);
         // Closing before the listening event cancels its callback in Node.
-        nextServer.once('close', resolve);
-        nextServer.listen(0, host, resolve);
+        nextServer.once('close', onClose);
+        nextServer.once('listening', onListen);
+        nextServer.listen(0, host);
       });
       if (run !== generation) { nextServer.close(); return status(); }
+      nextServer.on('error', (e) => {
+        if (run === generation) { error = e.message || '同步服务异常，将自动重试'; close(); announce(); }
+      });
       session = current;
       // Device identity remains in TXT. A new session needs a new DNS instance:
       // Android NSD may otherwise keep the previous instance's port and token.
       const instance = `${deviceId}-${crypto.randomBytes(4).toString('hex')}`;
-      unpublish = publish({ name: `Biu-${instance}`, host: `biu-${instance}.local`, port: nextServer.address().port,
+      const stopPublish = publish({ name: `Biu-${instance}`, host: `biu-${instance}.local`, port: nextServer.address().port,
         txt: { version: '2', account: digest(`biu-lan:${scope}`), device: deviceId, token: current.token,
           addresses: [...new Set(networks.map((entry) => entry.address))].slice(0, 8).join(',') } }, (e) => {
         if (run === generation) { error = e.message || '局域网发现不可用，将自动重试'; close(); announce(); }
       });
+      if (run !== generation) { stopPublish?.(); return status(); }
+      unpublish = stopPublish;
       announce(); return status();
     } catch (e) {
       if (run === generation) { error = e.message || '同步启动失败'; close(); announce(); }

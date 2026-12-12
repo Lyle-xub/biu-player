@@ -2090,15 +2090,15 @@ void Codec::AddSubdiagonalValues()
 
                 if (remaining_columns >= CAT_UNDER_WIN_THRESH_6) {
                     w = 6;
-                    next_check_i = remaining_columns - CAT_UNDER_WIN_THRESH_6;
+                    next_check_i = column_count - CAT_UNDER_WIN_THRESH_6;
                 }
                 else if (remaining_columns >= CAT_UNDER_WIN_THRESH_5) {
                     w = 5;
-                    next_check_i = remaining_columns - CAT_UNDER_WIN_THRESH_5;
+                    next_check_i = column_count - CAT_UNDER_WIN_THRESH_5;
                 }
                 else if (remaining_columns >= CAT_UNDER_WIN_THRESH_4) {
                     w = 4;
-                    next_check_i = remaining_columns - CAT_UNDER_WIN_THRESH_4;
+                    next_check_i = column_count - CAT_UNDER_WIN_THRESH_4;
                 }
                 else {
                     break;
@@ -2858,18 +2858,20 @@ WirehairResult Codec::ChooseMatrix(
         return Wirehair_InvalidInput;
     }
 
-    // Calculate message block count
+    // Calculate message block count without 64-bit wrap or premature uint16_t truncation
     _block_bytes = block_bytes;
-    _block_count = static_cast<uint16_t>((message_bytes + _block_bytes - 1) / _block_bytes);
-    _block_next_prime = NextPrime16(_block_count);
+    const uint64_t block_count = (message_bytes - 1) / _block_bytes + 1;
 
-    // Validate block count
-    if (_block_count < CAT_WIREHAIR_MIN_N) {
+    // Validate block count before NextPrime16 and uint16_t narrowing
+    if (block_count < CAT_WIREHAIR_MIN_N) {
         return Wirehair_BadInput_SmallN;
     }
-    if (_block_count > CAT_WIREHAIR_MAX_N) {
+    if (block_count > CAT_WIREHAIR_MAX_N) {
         return Wirehair_BadInput_LargeN;
     }
+
+    _block_count = static_cast<uint16_t>(block_count);
+    _block_next_prime = NextPrime16(_block_count);
 
     CAT_IF_DUMP(cout << "Total message = " << message_bytes << " bytes.  Block bytes = " << _block_bytes << endl;)
     CAT_IF_DUMP(cout << "Block count = " << _block_count << " +Prime=" << _block_next_prime << endl;)
@@ -2979,6 +2981,7 @@ WirehairResult Codec::ResumeSolveMatrix(
         const uint16_t first_heavy_row = _defer_count + _dense_count;
 
         new_pivot_i = 0;
+        bool found_pivot = false;
 
         // For each pivot in the list:
         for (unsigned pivot_i = _next_pivot; pivot_i < _pivot_count; ++pivot_i)
@@ -2991,12 +2994,13 @@ WirehairResult Codec::ResumeSolveMatrix(
             {
                 // Re-use it
                 new_pivot_i = (uint16_t)pivot_i;
+                found_pivot = true;
                 break;
             }
         }
 
         // If nothing was found, return error
-        if (!new_pivot_i) {
+        if (!found_pivot) {
             return Wirehair_ExtraInsufficient;
         }
 
@@ -3459,7 +3463,7 @@ WirehairResult Codec::ReconstructOutput(
     if (!message_out) {
         return Wirehair_InvalidInput;
     }
-    if (message_bytes != _block_bytes * (_block_count - 1) + _output_final_bytes) {
+    if (message_bytes != static_cast<uint64_t>(_block_bytes) * (_block_count - 1) + _output_final_bytes) {
         CAT_DEBUG_BREAK();
         return Wirehair_InvalidInput;
     }
@@ -3745,7 +3749,7 @@ bool Codec::AllocateWorkspace()
 
     // +1 for temporary space for MultiplyDenseValues()
     const unsigned recovery_rows = _block_count + _mix_count + 1;
-    const uint64_t recoverySizeBytes = static_cast<uint64_t>(recovery_rows) * _block_bytes;
+    const uint64_t recoverySizeBytes = (static_cast<uint64_t>(recovery_rows) * _block_bytes + 7) & ~static_cast<uint64_t>(7);
 
     // Count needed rows and columns
     const uint32_t row_count = _block_count + _extra_count;
@@ -4048,7 +4052,7 @@ uint32_t Codec::Encode(
     unsigned copyBytes;
 
     // If this is the last block:
-    if ((uint16_t)block_id == _block_count - 1) {
+    if (block_id == static_cast<uint32_t>(_block_count - 1)) {
         copyBytes = _input_final_bytes;
     }
     else {

@@ -6,10 +6,20 @@
     let flipAnimation = null;
     let flipped = false, quoteKey = null, quote = null, quoteError = '';
     let draft = null, error = '', saving = false, removing = false, disposed = false, ignoredText = '';
-    function render() {
+    let lastRenderKey = null;
+    function render(force = false) {
       if (disposed) return;
-      flipAnimation?.cancel();
       const state = manager.getSnapshot(), profile = R.activeProfile(state);
+      const activeDaily = ['ignored', 'muted', 'blocked'].map((type) =>
+        (state.daily?.[type] || []).filter((v) => v.active).map((v) => v.name));
+      const nextRenderKey = JSON.stringify([
+        state.ready, state.busy, state.error, state.enabled, state.activeId,
+        state.auto.samples, state.auto.pending, state.auto.sources, state.auto.tags,
+        state.profiles, activeDaily, flipped, error, saving, removing, draft ? draft.id ?? '' : null,
+      ]);
+      if (!force && nextRenderKey === lastRenderKey) return;
+      lastRenderKey = nextRenderKey;
+      flipAnimation?.cancel();
       const art = P.artwork(profile);
       const disabled = !state.ready || state.busy || saving;
       const button = (label, action, id = '', selected = false) => `<button type="button" class="btn-ghost${selected ? ' on' : ''}" data-action="${action}" data-id="${esc(id)}" ${disabled && action !== 'retry' ? 'disabled' : ''}>${esc(label)}</button>`;
@@ -33,7 +43,7 @@
         <div class="profile-details" ${flipped ? '' : 'hidden'}>
         <p>持续累积喜欢、自建歌单与有效收听。推荐信息流只进入候选库；长期兴趣与最近 14 天行为共同影响选曲。</p>
         <div class="profile-buttons">${[state.auto, ...state.profiles].map((p) => button(p.name + (state.activeId === p.id ? ' · 使用中' : ''), 'select', p.id, state.activeId === p.id)).join('')}</div>
-        <p>${profile.id === 'auto' ? `累计分析 ${state.auto.samples} 个视频${state.auto.pending ? ` · ${state.auto.pending} 个待分析` : ''} · 喜欢 ${state.auto.sources?.likes || 0} / 歌单 ${state.auto.sources?.playlists || 0} / 信息流 ${state.auto.sources?.feed || 0}` : '自定义画像 · 仅推荐标题或标签匹配的视频，不混入其他推荐；多个标签匹配任意一个，权重影响排序'}${state.enabled ? '' : ' · 当前未用于首页推荐'}</p>
+        <p>${profile.id === 'auto' ? `累计分析 ${state.auto.samples} 个视频${state.auto.pending ? ` · ${state.auto.pending} 个待分析` : ''} · 喜欢 ${state.auto.sources?.likes || 0} / 歌单 ${state.auto.sources?.playlists || 0} / 收听 ${state.auto.sources?.listens || 0}` : '自定义画像 · 仅推荐标题或标签匹配的视频，不混入其他推荐；多个标签匹配任意一个，权重影响排序'}${state.enabled ? '' : ' · 当前未用于首页推荐'}</p>
 
         ${state.busy ? '<p role="status">正在分析视频标签…</p>' : ''}
         <h4>画像忽略标签</h4><p>已自动过滤音乐推荐、音乐分享官、征集令等平台标签。歌单、合集、MV 等只识别为内容形式，不参与音乐兴趣。</p>
@@ -96,6 +106,7 @@
           flipAnimation = card.animate([{ transform: transform(90) }, { transform: transform(0) }],
             { duration: reducedMotion ? 0 : 260, easing: 'ease-out' });
           await flipAnimation.finished;
+          if (disposed || !card.isConnected) return;
           card.querySelector(flipped ? '.portrait-back button' : '.portrait-front').focus({ preventScroll: true });
         } catch (e) { if (e.name !== 'AbortError') console.error('画像翻面失败', e); }
         finally { flipAnimation = null; }
@@ -121,11 +132,12 @@
           else if (action === 'confirm-delete') await manager.edit({ type: 'delete', id: profile.id });
           else if (action === 'save' || action === 'copy') await manager.edit({ type: 'save', id: action === 'save' ? draft.id : undefined,
             name: draft.name + (action === 'copy' ? ' 副本' : ''), tags: R.parseTagsText(draft.text) });
-          draft = null; removing = false;
+          if (action === 'save' || action === 'copy' || action === 'select' || action === 'confirm-delete') draft = null;
+          if (action === 'confirm-delete' || action === 'select') removing = false;
         } catch (e) { error = e.message || '保存失败，请重试'; }
         finally { saving = false; }
       }
-      render();
+      render(true);
     }
     function input(event) {
       if (event.target.name === 'ignored-tag') ignoredText = event.target.value;
@@ -134,8 +146,8 @@
       if (event.target.name === 'profile-tags') draft.text = event.target.value;
     }
     host.addEventListener('click', act); host.addEventListener('input', input);
-    const unsubscribe = manager.subscribe(render);
-    render(); manager.ready().then(render).catch(() => {});
+    const unsubscribe = manager.subscribe(() => render());
+    render(true); manager.ready().catch(() => {});
     return () => { disposed = true; flipAnimation?.cancel(); unsubscribe(); host.removeEventListener('click', act); host.removeEventListener('input', input); host.replaceChildren(); };
   };
 })(typeof window === 'object' ? window : this);

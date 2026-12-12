@@ -62,7 +62,7 @@ export const DiscoveryCard = React.memo(function DiscoveryCard({ track, player, 
   return <View style={s.card}>
     <View pointerEvents="none" style={StyleSheet.absoluteFill}>
       <View testID="discovery-backdrop" style={[StyleSheet.absoluteFill, s.backdrop]}>
-        <RemoteImage uri={track.pic} width={720} height={960} blurRadius={32} cachePolicy="memory-disk" style={StyleSheet.absoluteFill} />
+        <RemoteImage uri={track.pic} width={240} height={320} blurRadius={32} cachePolicy="memory-disk" style={StyleSheet.absoluteFill} />
         <View style={s.tint} />
       </View>
       {canAttach && <VideoView key={revision} testID="discovery-video" player={player} surfaceType="textureView"
@@ -85,7 +85,11 @@ export const DiscoveryCard = React.memo(function DiscoveryCard({ track, player, 
 });
 
 export default function DiscoveryScreen({ navigation }) {
-  const context = usePlayer();
+  const context = usePlayer([
+    'account', 'discoveryRecommendMode', 'discoveryRecommendationManager', 'discoveryRecommendationProfile',
+    'current', 'player', 'playing', 'buffering', 'playError', 'queueSource', 'playQueue', 'syncDiscoveryQueue',
+    'resume', 'videoSource', 'quality', 'automaticVideoTransition', 'likes', 'libraryTracks', 'toggleLike', 'toggleLibrary',
+  ]);
   const { account, discoveryRecommendMode = 'all', discoveryRecommendationManager: manager,
     discoveryRecommendationProfile: profileState, current: playingTrack, player,
     playing, buffering, playError, queueSource, playQueue, syncDiscoveryQueue, resume, videoSource, quality, automaticVideoTransition } = context;

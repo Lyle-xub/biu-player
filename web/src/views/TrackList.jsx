@@ -9,16 +9,27 @@ const likeIcon = (
   <svg width="14" height="14" viewBox="0 0 24 24" fill="currentColor"><path d="M12 21C7 16.5 4 13.3 4 9.8 4 7.2 6 5 8.7 5c1.6 0 2.8.7 3.3 1.7C12.5 5.7 13.7 5 15.3 5 18 5 20 7.2 20 9.8c0 3.5-3 6.7-8 11.2z"/></svg>
 );
 
+const trackIdentity = new WeakMap();
+let trackIdentitySeq = 0;
+function getTrackId(t) {
+  if (!t || typeof t !== 'object') return 0;
+  let id = trackIdentity.get(t);
+  if (!id) { id = ++trackIdentitySeq; trackIdentity.set(t, id); }
+  return id;
+}
+
 /* 通用曲目行列表：行结构复刻 controller 旧版 trowHTML。
- * 拖拽排序与旧版一致走直接 DOM 操作（拖动中不 setState），dragend 才由 plReorder 发布新顺序；
+ * 拖拽排序拖动中走直接 DOM FLIP 预览，dragend 先还原 DOM 顺序再交由 React/plReorder 提交新数据，
+ * 避免 React reconciliation 与手动重排的 DOM 节点冲突；
  * 删除动画（t-removing → rAF t-gone → 280ms 后真正删除）由组件 state 驱动。 */
-export function TrackList({ tracks, current, editable, editing, listHint, containerId, onPlay, onDelete }) {
-  useSlice('likes'); // 订阅收藏变化，驱动心形 liked 重渲染（等价旧版的立即 classList.toggle）
+export function TrackList({ tracks, current, editable, editing, listHint, containerId, active = true, resetKey = null, onPlay, onDelete }) {
+  useSlice('likes', active); // 订阅收藏变化，驱动心形 liked 重渲染（等价旧版的立即 classList.toggle）
   const containerRef = useRef(null);
+  const dragOriginRef = useRef(null);
   const [removing, setRemoving] = useState(null);
   const pendingDelete = useRef(null);
   const { first, last } = useRowWindow(containerRef, tracks.length, TRACK_ROW_HEIGHT,
-    { allow: !editing, outerScroller: true });
+    { allow: !editing, active, outerScroller: true, resetKey });
 
   useEffect(() => () => {
     if (!pendingDelete.current) return;
@@ -57,6 +68,7 @@ export function TrackList({ tracks, current, editable, editing, listHint, contai
   const handleDragStart = (e) => {
     const row = e.target.closest('.trow');
     if (!row?.draggable) { e.preventDefault(); return; }
+    dragOriginRef.current = rows();
     e.dataTransfer.effectAllowed = 'move';
     e.dataTransfer.setData('text/plain', row.dataset.qi);
     row.classList.add('dragging');
@@ -67,8 +79,19 @@ export function TrackList({ tracks, current, editable, editing, listHint, contai
     if (!row?.classList.contains('dragging')) return;
     row.draggable = false;
     row.classList.remove('dragging');
-    // 拖动中 DOM 已实时重排，松手时按 DOM 顺序（data-qi 为原下标）写回数据
+    const container = containerRef.current;
+    // 读取拖拽后的顺序（data-qi 为原下标），再把 DOM 还原到 React 托管的初始顺序，避免 reconcile 错位
     const order = rows().map((x) => +x.dataset.qi);
+    const origin = dragOriginRef.current;
+    dragOriginRef.current = null;
+    if (container && origin) {
+      for (const node of origin) {
+        node.classList.remove('fly');
+        node.style.transition = '';
+        node.style.transform = '';
+        if (node.parentNode === container) container.appendChild(node);
+      }
+    }
     window.biuActions.plReorder(order);
   };
 
@@ -107,6 +130,9 @@ export function TrackList({ tracks, current, editable, editing, listHint, contai
     }));
   };
 
+  const trackKeyOf = window.biuActions?.trackKey;
+  const currentKey = current && trackKeyOf ? trackKeyOf(current) : '';
+
   return (
     <div id={containerId} ref={containerRef} onClick={handleClick}
       onDragStart={editing ? handleDragStart : undefined} onDragEnd={editing ? handleDragEnd : undefined}
@@ -116,8 +142,9 @@ export function TrackList({ tracks, current, editable, editing, listHint, contai
         ? (listHint != null ? <div className="list-hint">{listHint}</div> : null)
         : tracks.slice(first, last).map((t, offset) => {
           const i = first + offset;
-          return <TrackRow key={`${t.bvid || t.title || 'track'}-${i}`} track={t} pic={t.pic} i={i}
-            active={current === t} editable={editable} liked={!!window.biuActions?.isLiked(t)}
+          const isCurrent = !!current && (current === t || (!!currentKey && trackKeyOf(t) === currentKey));
+          return <TrackRow key={`tr-${getTrackId(t)}-${i}`} track={t} pic={t.pic} i={i}
+            active={isCurrent} editable={editable} liked={!!window.biuActions?.isLiked(t)}
             removing={removing?.i === i ? removing : null} />;
         })}
       {last < tracks.length && <div aria-hidden="true" style={{ height: (tracks.length - last) * TRACK_ROW_HEIGHT }} />}
@@ -127,12 +154,15 @@ export function TrackList({ tracks, current, editable, editing, listHint, contai
 
 const TrackRow = memo(function TrackRow({ track, pic, i, active, editable, liked, removing }) {
   const t = useTrackSource(track);
+  const thumb = pic && typeof window !== 'undefined' && typeof window.optimizedCoverUrl === 'function'
+    ? window.optimizedCoverUrl(pic, 128, 128) : pic;
+  const clearDraggable = (e) => { const row = e.currentTarget.closest('.trow'); if (row && !row.classList.contains('dragging')) row.draggable = false; };
   return (
     <div className={`trow${active ? ' on' : ''}${editable ? ' editable' : ''}${removing ? ' t-removing' : ''}${removing?.gone ? ' t-gone' : ''}`}
       data-qi={i} style={removing ? { height: `${removing.height}px` } : undefined}>
       <span className="idx num"><i>{String(i + 1).padStart(2, '0')}</i><svg width="11" height="11" viewBox="0 0 24 24" fill="currentColor"><path d="M8 5v14l11-7z"/></svg></span>
-      <span className="tt"><span className="tcov">{pic
-        ? <img src={pic} loading="lazy" decoding="async" alt="" />
+      <span className="tt"><span className="tcov">{thumb
+        ? <img src={thumb} loading="lazy" decoding="async" alt="" />
         : <span style={{ display: 'contents' }} dangerouslySetInnerHTML={{ __html: window.coverSVG(t.seed || 1, 100) }} />}</span>
         <span className="track-copy"><b className="track-title-line"><ResolvedTrackAttribution track={t} />{t.isLive ? <span className="tag-live">直播</span> : null}</b>
           <small className="track-artist-line"><ResolvedTrackAttribution track={t} artist /></small></span></span>
@@ -141,7 +171,8 @@ const TrackRow = memo(function TrackRow({ track, pic, i, active, editable, liked
       <span className="t-acts"><span className={`like${liked ? ' liked' : ''}`} data-like={i}>{likeIcon}</span>{editable && (
         <>
           <span className="t-grip" role="button" aria-label="拖动排序" title="按住拖动排序"
-            onPointerDown={(e) => { const row = e.currentTarget.closest('.trow'); if (row) row.draggable = true; }}>
+            onPointerDown={(e) => { const row = e.currentTarget.closest('.trow'); if (row) row.draggable = true; }}
+            onPointerUp={clearDraggable} onPointerCancel={clearDraggable}>
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round"><path d="M4 7h16M4 12h16M4 17h16"/></svg></span>
           <span className="t-del" data-del={i} role="button" aria-label="从歌单删除" title="从歌单删除">
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round"><path d="M6 6l12 12M18 6L6 18"/></svg></span>

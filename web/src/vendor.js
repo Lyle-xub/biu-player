@@ -1,3 +1,5 @@
+import BiuSpectrum from '../../renderer/spectrum-visualizer.js';
+window.BiuSpectrum = BiuSpectrum;
 import BiuVideoDownload from '../../renderer/video-download.js';
 window.BiuVideoDownload = BiuVideoDownload;
 import BiuCoverEditor from '../../renderer/playlist-cover-editor.js';

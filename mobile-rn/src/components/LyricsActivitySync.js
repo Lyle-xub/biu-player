@@ -13,27 +13,25 @@ const supported = Platform.OS === 'ios';
 const defaultCoverColor = [9 / 255, 9 / 255, 11 / 255];
 
 export default function LyricsActivitySync() {
+  if (!supported) return null;
+  return <IosLyricsActivitySync />;
+}
+
+function IosLyricsActivitySync() {
   const {
     current, queue, index, playing, buffering, mediaDeferred, lyricSettings, seekRevision,
     desktopLyricsEnabled, lockScreenLyricsEnabled, dynamicIslandLyricsEnabled,
   } = usePlayer(['current', 'queue', 'index', 'playing', 'buffering', 'mediaDeferred', 'lyricSettings', 'seekRevision', 'desktopLyricsEnabled', 'lockScreenLyricsEnabled', 'dynamicIslandLyricsEnabled']);
-  const { position } = usePlaybackProgress({ background: true });
-  const [lyricResult, setLyricResult] = useState({ key: null, lines: [] });
-  const [activityRendererReady, setActivityRendererReady] = useState(!supported);
+  const [activityRendererReady, setActivityRendererReady] = useState(false);
   const [coverColor, setCoverColor] = useState(defaultCoverColor);
   const lastWidgetPayload = useRef('');
   const activityQueue = useRef(Promise.resolve());
   const latestActivityPayload = useRef(null);
   const lastActivityInput = useRef(null);
-  const key = trackKeyOf(current);
-  const setting = lyricSettings[key];
-  const lines = lyricResult.key === key ? lyricResult.lines : [];
-  const lyricPosition = (Number(position) || 0) + (Number(setting?.offset) || 0);
   const needsLyrics = !mediaDeferred && (desktopLyricsEnabled || lockScreenLyricsEnabled || dynamicIslandLyricsEnabled);
   const needsActivity = !mediaDeferred && (lockScreenLyricsEnabled || dynamicIslandLyricsEnabled);
 
   useEffect(() => {
-    if (!supported) return undefined;
     let cancelled = false;
     // ActivityKit outlives the JS process. End the previous playback session
     // before publishing this one, even when the renderer version is unchanged.
@@ -53,17 +51,86 @@ export default function LyricsActivitySync() {
   }, []);
 
   useEffect(() => {
-    if (!supported || !needsLyrics) return undefined;
+    if (!mediaDeferred || !current) return;
+    setLyricsPiPEnabled(false);
+    // Clear a widget's old playing state using local metadata only.
+    if (desktopLyricsEnabled) LyricsWidget.updateSnapshot({
+      title: current.title || 'Biu Player', artist: current.up || '',
+      currentLine: '', nextLine: '', playing: false,
+    });
+  }, [mediaDeferred, current, desktopLyricsEnabled]);
+
+  useEffect(() => {
+    if (desktopLyricsEnabled) return;
+    lastWidgetPayload.current = '';
+    setLyricsPiPEnabled(false);
+    LyricsWidget.updateSnapshot({
+      title: 'Biu Player', artist: '', currentLine: '桌面歌词已关闭', nextLine: '', playing: false,
+    });
+  }, [desktopLyricsEnabled]);
+
+  useEffect(() => {
+    if (desktopLyricsEnabled && current) return;
+    setLyricsPiPEnabled(false);
+  }, [current, desktopLyricsEnabled]);
+
+  useEffect(() => {
+    if (needsActivity && current) return;
+    latestActivityPayload.current = null;
+    lastActivityInput.current = null;
+    activityQueue.current = activityQueue.current.catch(() => {}).then(async () => {
+      await Promise.allSettled(LyricsLiveActivity.getInstances().map((instance) => instance.end('immediate')));
+    }).catch(() => {});
+  }, [current, needsActivity]);
+
+  if (!needsLyrics || !current) return null;
+  return (
+    <IosLyricsActiveSync
+      current={current}
+      queue={queue}
+      index={index}
+      playing={playing}
+      buffering={buffering}
+      lyricSettings={lyricSettings}
+      seekRevision={seekRevision}
+      desktopLyricsEnabled={desktopLyricsEnabled}
+      lockScreenLyricsEnabled={lockScreenLyricsEnabled}
+      dynamicIslandLyricsEnabled={dynamicIslandLyricsEnabled}
+      needsActivity={needsActivity}
+      activityRendererReady={activityRendererReady}
+      coverColor={coverColor}
+      setCoverColor={setCoverColor}
+      lastWidgetPayload={lastWidgetPayload}
+      activityQueue={activityQueue}
+      latestActivityPayload={latestActivityPayload}
+      lastActivityInput={lastActivityInput}
+    />
+  );
+}
+
+function IosLyricsActiveSync({
+  current, queue, index, playing, buffering, lyricSettings, seekRevision,
+  desktopLyricsEnabled, lockScreenLyricsEnabled, dynamicIslandLyricsEnabled,
+  needsActivity, activityRendererReady, coverColor, setCoverColor,
+  lastWidgetPayload, activityQueue, latestActivityPayload, lastActivityInput,
+}) {
+  const { position } = usePlaybackProgress({ background: true });
+  const [lyricResult, setLyricResult] = useState({ key: null, lines: [] });
+  const key = trackKeyOf(current);
+  const setting = lyricSettings[key];
+  const lines = lyricResult.key === key ? lyricResult.lines : [];
+  const lyricPosition = (Number(position) || 0) + (Number(setting?.offset) || 0);
+
+  useEffect(() => {
     let cancelled = false;
     setLyricResult({ key, lines: [] });
     loadTrackLyrics(current, setting).then((result) => {
       if (!cancelled) setLyricResult({ key, lines: result });
     }).catch(() => { if (!cancelled) setLyricResult({ key, lines: [] }); });
     return () => { cancelled = true; };
-  }, [needsLyrics, key, current?.cid, setting?.lines]); // eslint-disable-line react-hooks/exhaustive-deps
+  }, [key, current?.cid, setting?.lines, setting?.match]); // eslint-disable-line react-hooks/exhaustive-deps
 
   useEffect(() => {
-    if (!supported || !needsLyrics) return undefined;
     let cancelled = false;
     // Retain the displayed color while an uncached cover loads; never insert
     // a default-color frame between two songs (including split tracks).
@@ -71,15 +138,15 @@ export default function LyricsActivitySync() {
       if (!cancelled && value) setCoverColor(value);
     });
     return () => { cancelled = true; };
-  }, [needsLyrics, current?.pic]);
+  }, [current?.pic, setCoverColor]);
 
   useEffect(() => {
-    if (!supported || !needsLyrics || !queue?.length) return;
+    if (!queue?.length) return;
     for (const offset of [1, 2, -1]) {
       const next = queue[((index || 0) + offset + queue.length) % queue.length];
       void loadCoverColor(next?.pic);
     }
-  }, [needsLyrics, queue, index]);
+  }, [queue, index]);
 
   const preparedLines = useMemo(() => prepareSystemLyrics(lines), [lines]);
   // Loading lyrics or updating settings must not stamp an old position as a
@@ -92,7 +159,7 @@ export default function LyricsActivitySync() {
   const activityTick = Math.floor(lyricPosition);
 
   useEffect(() => {
-    if (!supported || !activityRendererReady || !current || mediaDeferred) return;
+    if (!activityRendererReady || !current) return;
     const line = slots[activeSlot];
     const nextLine = slots[1 - activeSlot];
     const base = {
@@ -167,42 +234,9 @@ export default function LyricsActivitySync() {
       }).catch(() => { lastActivityInput.current = null; });
     }
   }, [
-    slotKey, activeSlot, activityRendererReady, activityTick, buffering, current, mediaDeferred, desktopLyricsEnabled, dynamicIslandLyricsEnabled,
+    slotKey, activeSlot, activityRendererReady, activityTick, buffering, current, desktopLyricsEnabled, dynamicIslandLyricsEnabled,
     coverColor, lines, lockScreenLyricsEnabled, needsActivity, playing, seekRevision, setting?.offset,
   ]);
-
-  useEffect(() => {
-    if (!supported || !mediaDeferred || !current) return;
-    setLyricsPiPEnabled(false);
-    // Clear a widget's old playing state using local metadata only.
-    if (desktopLyricsEnabled) LyricsWidget.updateSnapshot({
-      title: current.title || 'Biu Player', artist: current.up || '',
-      currentLine: '', nextLine: '', playing: false,
-    });
-  }, [mediaDeferred, current, desktopLyricsEnabled]);
-
-  useEffect(() => {
-    if (!supported || desktopLyricsEnabled) return;
-    lastWidgetPayload.current = '';
-    setLyricsPiPEnabled(false);
-    LyricsWidget.updateSnapshot({
-      title: 'Biu Player', artist: '', currentLine: '桌面歌词已关闭', nextLine: '', playing: false,
-    });
-  }, [desktopLyricsEnabled]);
-
-  useEffect(() => {
-    if (!supported || (desktopLyricsEnabled && current)) return;
-    setLyricsPiPEnabled(false);
-  }, [current, desktopLyricsEnabled]);
-
-  useEffect(() => {
-    if (!supported || (needsActivity && current)) return;
-    latestActivityPayload.current = null;
-    lastActivityInput.current = null;
-    activityQueue.current = activityQueue.current.catch(() => {}).then(async () => {
-      await Promise.allSettled(LyricsLiveActivity.getInstances().map((instance) => instance.end('immediate')));
-    }).catch(() => {});
-  }, [current, needsActivity]);
 
   return null;
 }

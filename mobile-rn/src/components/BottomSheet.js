@@ -51,6 +51,10 @@ function SheetSurface({ visible, placement, onHidden, onClose, animationType, st
   const drag = useRef(new Animated.Value(0)).current;
   const dragEvent = React.useMemo(() => Animated.event([{ nativeEvent: { translationY: drag } }],
     { useNativeDriver: true }), [drag]);
+  const translateY = React.useMemo(() => Animated.add(
+    animationType === 'fade' ? 0 : progress.interpolate({ inputRange: [0, 1], outputRange: [windowHeight, 0] }),
+    drag.interpolate({ inputRange: [0, windowHeight], outputRange: [0, windowHeight], extrapolate: 'clamp' }),
+  ), [animationType, progress, drag, windowHeight]);
   const centered = placement === 'center';
 
   useEffect(() => {
@@ -102,9 +106,7 @@ function SheetSurface({ visible, placement, onHidden, onClose, animationType, st
           paddingBottom: centered ? 22 : insets.bottom + 18,
           marginLeft: insets.left, marginRight: insets.right,
           opacity: animationType === 'fade' ? progress : 1,
-          transform: [{ translateY: Animated.add(animationType === 'fade' ? 0
-            : progress.interpolate({ inputRange: [0, 1], outputRange: [windowHeight, 0] }),
-          drag.interpolate({ inputRange: [0, windowHeight], outputRange: [0, windowHeight], extrapolate: 'clamp' })) }],
+          transform: [{ translateY }],
         }]}>
         {!centered && <PanGestureHandler enabled={visible} minDist={4} maxPointers={1}
           onGestureEvent={dragEvent} onHandlerStateChange={onDragState}>

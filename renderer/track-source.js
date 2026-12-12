@@ -2,10 +2,32 @@
 (function(root) {
   function create({ view, get, set }) {
     const pending = new Map(), sources = new Map();
+    const MAX_SOURCES = 500, MISS_TTL = 30000;
+    const remember = (bvid, entry) => {
+      if (sources.has(bvid)) sources.delete(bvid);
+      sources.set(bvid, entry);
+      if (sources.size > MAX_SOURCES) sources.delete(sources.keys().next().value);
+    };
+    function lookup(bvid) {
+      if (sources.has(bvid)) {
+        const entry = sources.get(bvid);
+        if (entry.hit) return entry.value;
+        if (Date.now() - entry.at < MISS_TTL) return null;
+      }
+      const stored = get(`biu-video-source:${bvid}`, null);
+      if (stored) {
+        remember(bvid, { hit: true, value: stored });
+        return stored;
+      }
+      remember(bvid, { hit: false, at: Date.now() });
+      return null;
+    }
     function sourceTrack(t) {
       if (!t?.isSegment) return t;
+      if (t.parentTitle && t.parentUp && t.parentMid) return t;
       const bvid = t.parentBvid || t.bvid;
-      const cached = sources.get(bvid) || get(`biu-video-source:${bvid}`, null);
+      if (!bvid) return t;
+      const cached = lookup(bvid);
       return cached ? { ...t, parentTitle: t.parentTitle || cached.title,
         parentUp: t.parentUp || cached.up, parentMid: t.parentMid || cached.mid } : t;
     }
@@ -17,7 +39,7 @@
           const source = { title: detail?.title, up: detail?.owner?.name || detail?.up,
             mid: detail?.owner?.mid || detail?.mid };
           if (source.title && source.up && Number(source.mid) > 0) {
-            sources.set(bvid, source);
+            remember(bvid, { hit: true, value: source });
             set(`biu-video-source:${bvid}`, source);
           }
         }).catch(() => {}).finally(() => pending.delete(bvid));

@@ -66,8 +66,8 @@
       if (nextKey === key) return;
       const token = ++revision;
       key = nextKey;
-      const visible = pill.getClientRects().length > 0 && root.getComputedStyle(pill).visibility !== 'hidden';
-      const shouldAnimate = animate && visible && !reduced() && !!content.animate;
+      const visible = animate && pill.getClientRects().length > 0 && root.getComputedStyle(pill).visibility !== 'hidden';
+      const shouldAnimate = visible && !reduced() && !!content.animate;
       const apply = () => {
         if (token !== revision) return;
         cleanup();
@@ -105,9 +105,8 @@
                 { opacity: 1, transform: 'translate3d(0,0,0)' },
               ], { duration: 460, easing: 'cubic-bezier(.22,.68,.25,1)', fill: 'forwards' }),
             ];
-            animations[1].finished.then(() => {
-              if (token === revision) cleanup();
-            }).catch(() => {});
+            const settle = () => { if (token === revision) cleanup(); };
+            animations[1].finished.then(settle, settle);
           });
         });
       };

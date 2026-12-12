@@ -2,45 +2,57 @@
  * 3.5s 自动轮播 + 手动滑动（ScrollView pagingEnabled，无第三方轮播依赖）+ 圆点指示器，
  * 点击直接播放对应曲目。圆角与 TrackCard 一致（16）。
  */
-import React, { useEffect, useRef, useState } from 'react';
-import { Dimensions, ScrollView, StyleSheet, Text, TouchableOpacity, View } from 'react-native';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { ScrollView, StyleSheet, Text, TouchableOpacity, useWindowDimensions, View } from 'react-native';
+import { useIsFocused } from '@react-navigation/native';
 import { LinearGradient } from 'expo-linear-gradient';
 import { colors } from '../theme';
 import { IconNote } from './icons';
 import RemoteImage from './RemoteImage';
+import useAppForeground from '../performance/useAppForeground';
 
-const PAGE_W = Dimensions.get('window').width - 28; // 对齐 scrollContent 的 14px 双侧边距
 const AUTO_MS = 3500;
 
-export default function HomeBanner({ tracks, onPress }) {
-  const items = (tracks || []).slice(0, 5);
+const HomeBanner = React.memo(function HomeBanner({ tracks, onPress }) {
+  const { width: windowWidth } = useWindowDimensions();
+  const pageWidth = Math.max(120, windowWidth - 28);
+  const focused = useIsFocused();
+  const foreground = useAppForeground();
+  const active = focused && foreground;
+  const items = useMemo(() => (tracks || []).slice(0, 5), [tracks]);
   const [index, setIndex] = useState(0);
   const scrollRef = useRef(null);
   const timerRef = useRef(null);
   const indexRef = useRef(0);
+  const pageWidthRef = useRef(pageWidth);
+  pageWidthRef.current = pageWidth;
 
-  const stopTimer = () => { clearInterval(timerRef.current); timerRef.current = null; };
-  const startTimer = () => {
+  const stopTimer = useCallback(() => { clearInterval(timerRef.current); timerRef.current = null; }, []);
+  const startTimer = useCallback(() => {
     stopTimer();
-    if (items.length < 2) return;
+    if (!active || items.length < 2) return;
     timerRef.current = setInterval(() => {
       const nextIdx = (indexRef.current + 1) % items.length;
       indexRef.current = nextIdx;
       setIndex(nextIdx);
-      scrollRef.current && scrollRef.current.scrollTo({ x: nextIdx * PAGE_W, animated: true });
+      scrollRef.current && scrollRef.current.scrollTo({ x: nextIdx * pageWidthRef.current, animated: true });
     }, AUTO_MS);
-  };
+  }, [active, items.length, stopTimer]);
 
+  const firstBvid = items[0] && items[0].bvid;
   useEffect(() => {
     indexRef.current = 0;
     setIndex(0);
     scrollRef.current && scrollRef.current.scrollTo({ x: 0, animated: false });
+  }, [items.length, firstBvid]);
+
+  useEffect(() => {
     startTimer();
     return stopTimer;
-  }, [items.length, items[0] && items[0].bvid]); // eslint-disable-line react-hooks/exhaustive-deps
+  }, [startTimer, stopTimer, firstBvid]);
 
   const onMomentumEnd = ({ nativeEvent }) => {
-    const i = Math.round(nativeEvent.contentOffset.x / PAGE_W);
+    const i = Math.round(nativeEvent.contentOffset.x / pageWidthRef.current);
     indexRef.current = i;
     setIndex(i);
     startTimer(); // 手动滑完重置自动轮播节奏
@@ -63,7 +75,7 @@ export default function HomeBanner({ tracks, onPress }) {
           <TouchableOpacity
             key={t.bvid || t.aid || i}
             activeOpacity={0.88}
-            style={styles.page}
+            style={[styles.page, { width: pageWidth }]}
             onPress={() => onPress && onPress(t, i)}
           >
             <View style={styles.mediaClip}>
@@ -91,13 +103,15 @@ export default function HomeBanner({ tracks, onPress }) {
       </View>
     </View>
   );
-}
+});
+
+export default HomeBanner;
 
 const styles = StyleSheet.create({
   wrap: { marginBottom: 14 },
   scroll: { borderRadius: 16 },
   page: {
-    width: PAGE_W, aspectRatio: 16 / 9,
+    aspectRatio: 16 / 9,
     borderRadius: 16, overflow: 'hidden',
     backgroundColor: '#1a1e14',
     borderWidth: 1, borderColor: colors.cardBorder,

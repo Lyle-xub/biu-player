@@ -61,13 +61,24 @@ function mockTracks() {
 }
 
 /* ---------- 工具 ---------- */
-// 去掉搜索标题里的 <em class="keyword"> 高亮标签
-const stripEm = (s) => String(s || '').replace(/<[^>]+>/g, '');
+const HTML_ENTITIES = { amp: '&', lt: '<', gt: '>', quot: '"', apos: "'", nbsp: ' ' };
+function decodeHtmlEntities(s) {
+  const text = String(s || '');
+  if (!text.includes('&')) return text;
+  return text.replace(/&(#x[0-9a-f]+|#\d+|amp|lt|gt|quot|apos|nbsp);/gi, (m, code) => {
+    const low = code.toLowerCase();
+    if (Object.hasOwn(HTML_ENTITIES, low)) return HTML_ENTITIES[low];
+    const n = low.startsWith('#x') ? parseInt(low.slice(2), 16) : parseInt(low.slice(1), 10);
+    return Number.isFinite(n) && n > 0 && n <= 0x10ffff ? String.fromCodePoint(n) : m;
+  });
+}
+// 去掉搜索标题里的 <em class="keyword"> 高亮标签并还原 HTML 实体
+const stripEm = (s) => decodeHtmlEntities(String(s || '').replace(/<[^>]+>/g, ''));
 // "m:ss" / "h:mm:ss" → 秒（搜索结果 duration 是字符串）
 function parseDur(d) {
-  if (typeof d === 'number') return d;
+  if (typeof d === 'number') return Number.isFinite(d) ? d : 0;
   const parts = String(d || '0:00').split(':').map(Number);
-  return parts.reduce((acc, n) => acc * 60 + (n || 0), 0);
+  return parts.reduce((acc, n) => acc * 60 + (Number.isFinite(n) ? n : 0), 0);
 }
 // 排行 / 全分区视频搜索条目统一为 track
 function toTrack(v) {
@@ -83,7 +94,7 @@ function toTrack(v) {
     desc: String(v.desc || v.description || '').slice(0, 1500),
     up: (v.owner && v.owner.name) || v.author || '',
     duration: parseDur(v.duration),
-    pic: v.pic ? (v.pic.startsWith('//') ? 'https:' + v.pic : v.pic.replace(/^http:/, 'https:')) : null,
+    pic: absImg(v.pic),
   };
 }
 
@@ -101,12 +112,12 @@ function recommendationToTrack(item, detail) {
     title: stripEm(item.title || detail.title),
     up: (item.owner && item.owner.name) || (detail.owner && detail.owner.name) || '',
     duration: Number(item.duration || detail.duration || 0),
-    pic: (item.pic || detail.pic || '').replace(/^http:/, 'https:'),
+    pic: absImg(item.pic || detail.pic) || '',
     mid: item.owner?.mid || detail.owner?.mid || 0,
     tid: detail.tid,
     tags: detail.tags || (typeof item.tag === 'string' ? item.tag.split(',') : []),
     desc: String(detail.desc || item.description || '').slice(0, 1500),
-    tname: detail.tname || '音乐',
+    tname: detail.tname || '',
     recommendationReason: item.rcmd_reason && item.rcmd_reason.content || '',
     stat: item.stat || detail.stat || null,
   };
@@ -120,17 +131,57 @@ function withApiTimeout(promise, ms = 8000, message = 'B 站接口请求超时')
   ]).finally(() => clearTimeout(timer));
 }
 
+function withApiAbort(promise, signal) {
+  if (!signal) return promise;
+  if (signal.aborted) return Promise.reject(Object.assign(new Error('推荐请求已取消'), { name: 'AbortError' }));
+  let onAbort;
+  return Promise.race([
+    promise,
+    new Promise((_, reject) => {
+      onAbort = () => reject(Object.assign(new Error('推荐请求已取消'), { name: 'AbortError' }));
+      signal.addEventListener('abort', onAbort, { once: true });
+    }),
+  ]).finally(() => {
+    if (onAbort) signal.removeEventListener('abort', onAbort);
+  });
+}
+
 // 图片地址归一：B 站接口常返回协议相对（//i0.hdslb.com/…）或 http 地址，
 // file:// 页面里协议相对会被解析成 file:// 导致裂图，统一补成 https
 function absImg(u) {
-  if (!u) return null;
-  if (u.startsWith('//')) return 'https:' + u;
-  return u.replace(/^http:/, 'https:');
+  if (!u || typeof u !== 'string') return null;
+  const trimmed = u.trim();
+  if (!trimmed) return null;
+  if (trimmed.startsWith('//')) return 'https:' + trimmed;
+  return trimmed.replace(/^http:/i, 'https:');
+}
+
+// 渲染层按需裁切 B 站图床（与手机端 RemoteImage 一致），不改动存储/同步的原始 pic 字段。
+function optimizedCoverUrl(value, width = 480, height = width) {
+  const normalized = absImg(value);
+  if (!normalized) return null;
+  if (!/^https:\/\/i[0-2]\.hdslb\.com\//i.test(normalized)) return normalized;
+  const splitIdx = normalized.search(/[?#]/);
+  const base = splitIdx >= 0 ? normalized.slice(0, splitIdx) : normalized;
+  const suffix = splitIdx >= 0 ? normalized.slice(splitIdx) : '';
+  const cleaned = base.replace(/@[^/]+$/, '');
+  const w = Math.max(1, Math.round(width || 480));
+  const h = Math.max(1, Math.round(height || w));
+  return `${cleaned}@${w}w_${h}h_1c.webp${suffix}`;
 }
 
 async function jget(url, opts) {
+  const signal = opts && opts.signal;
+  if (signal && signal.aborted) throw Object.assign(new Error('推荐请求已取消'), { name: 'AbortError' });
+  const timeoutMs = (opts && opts.timeout) || 8000;
+  let ipcOpts;
+  if (opts) {
+    const { signal: _s, timeout: _t, retry: _r, detailConcurrency: _dc, ...rest } = opts;
+    if (Object.keys(rest).length) ipcOpts = rest;
+  }
   // IPC/网络偶发不返回时必须主动结束；否则 videoManifest 会缓存永久 pending 的 Promise。
-  const r = await withApiTimeout(window.bili.get(url, opts), 8000);
+  const req = ipcOpts ? window.bili.get(url, ipcOpts) : window.bili.get(url);
+  const r = await withApiAbort(withApiTimeout(req, timeoutMs), signal);
   if (r.status !== 200) throw Object.assign(new Error(r.status === -1 ? (r.body || '网络连接失败') : 'HTTP ' + r.status), { status: r.status });
   const d = JSON.parse(r.body);
   if (d.code !== 0) throw Object.assign(new Error(d.message || ('code ' + d.code)), { code: d.code });
@@ -143,6 +194,98 @@ const VIDEO_QUALITY_NAMES = {
   120: '4K', 125: 'HDR', 126: '杜比视界', 127: '8K',
 };
 const videoManifestCache = new Map();
+const viewPending = new Map();
+const viewCache = new Map();
+const VIEW_CACHE_TTL = 10 * 60 * 1000;
+let bgViewActive = 0;
+let bgViewNextAt = 0;
+let bgViewLimitedUntil = 0;
+const bgViewQueue = [];
+let _probeVideo = null;
+
+function readViewCache(bvid) {
+  const entry = viewCache.get(bvid);
+  if (!entry) return null;
+  if (Date.now() - entry.time >= VIEW_CACHE_TTL) { viewCache.delete(bvid); return null; }
+  return entry.data;
+}
+
+function writeViewCache(bvid, data) {
+  if (!bvid || !data || (!data.cid && !data.bvid)) return;
+  viewCache.delete(bvid);
+  viewCache.set(bvid, { time: Date.now(), data });
+  if (viewCache.size > 240) viewCache.delete(viewCache.keys().next().value);
+}
+
+function pumpBgViewQueue() {
+  while (bgViewActive < 2 && bgViewQueue.length) {
+    const waiter = bgViewQueue.shift();
+    if (waiter.done) continue;
+    const waitMs = Math.max(0, bgViewNextAt - Date.now());
+    bgViewNextAt = Date.now() + waitMs + 140;
+    bgViewActive += 1;
+    waiter.grant(waitMs);
+  }
+}
+
+async function fetchBackgroundView(bvid, opts = {}) {
+  const cached = readViewCache(bvid);
+  if (cached) return cached;
+  if (Date.now() < bgViewLimitedUntil) {
+    throw Object.assign(new Error('HTTP 412'), { status: 412 });
+  }
+  const signal = opts.signal;
+  if (signal?.aborted) throw Object.assign(new Error('推荐请求已取消'), { name: 'AbortError' });
+  let releaseCalled = false;
+  const release = () => {
+    if (releaseCalled) return;
+    releaseCalled = true;
+    bgViewActive = Math.max(0, bgViewActive - 1);
+    pumpBgViewQueue();
+  };
+  await new Promise((resolve, reject) => {
+    let timer = null;
+    const waiter = { done: false, grant: null };
+    const onAbort = () => {
+      if (waiter.done) return;
+      waiter.done = true;
+      if (timer) { clearTimeout(timer); timer = null; release(); }
+      reject(Object.assign(new Error('推荐请求已取消'), { name: 'AbortError' }));
+    };
+    if (signal) signal.addEventListener('abort', onAbort, { once: true });
+    waiter.grant = (waitMs) => {
+      if (waiter.done || signal?.aborted) { release(); return; }
+      const proceed = () => {
+        timer = null;
+        if (signal) signal.removeEventListener('abort', onAbort);
+        if (waiter.done || signal?.aborted) { release(); return; }
+        waiter.done = true;
+        resolve();
+      };
+      if (waitMs > 0) timer = setTimeout(proceed, waitMs);
+      else proceed();
+    };
+    bgViewQueue.push(waiter);
+    pumpBgViewQueue();
+  });
+  try {
+    const cachedAfterWait = readViewCache(bvid);
+    if (cachedAfterWait) return cachedAfterWait;
+    if (Date.now() < bgViewLimitedUntil) {
+      throw Object.assign(new Error('HTTP 412'), { status: 412 });
+    }
+    const detail = await jget('https://api.bilibili.com/x/web-interface/view?bvid=' + encodeURIComponent(bvid), opts);
+    writeViewCache(bvid, detail);
+    return detail;
+  } catch (error) {
+    if (error && (error.status === 412 || error.status === 429)) {
+      bgViewLimitedUntil = Date.now() + 60 * 1000;
+    }
+    throw error;
+  } finally {
+    release();
+  }
+}
 
 /* ---------- MixSplitR：长视频分切检测与歌曲匹配 ---------- */
 // 解析简介/评论里的时间轴文本（"03:25 歌名" 一行一条），to 取下一行起点
@@ -150,14 +293,21 @@ function parseTimestampLines(text, totalDuration) {
   const segs = [];
   String(text || '').split(/\r?\n/).forEach((raw) => {
     const line = raw.trim();
-    const m = line.match(/(\d{1,3})[:：](\d{1,2})(?:[:：](\d{1,2}))?/);
+    const m = line.match(/(\d{1,3})[:：](\d{2})(?:[:：](\d{2}))?/);
     if (!m) return;
-    const sec = m[3] !== undefined
-      ? (+m[1]) * 3600 + (+m[2]) * 60 + (+m[3])
-      : (+m[1]) * 60 + (+m[2]);
+    let sec;
+    if (m[3] !== undefined) {
+      const mm = +m[2], ss = +m[3];
+      if (mm >= 60 || ss >= 60) return;
+      sec = (+m[1]) * 3600 + mm * 60 + ss;
+    } else {
+      const ss = +m[2];
+      if (ss >= 60) return;
+      sec = (+m[1]) * 60 + ss;
+    }
     if (totalDuration && sec >= totalDuration) return;
     let name = line.replace(m[0], ' ')
-      .replace(/^[Pp]?\d{1,2}[.、)）]?\s*/, '')
+      .replace(/^[Pp]?\d{1,2}[.、)）]\s*/, '')
       .replace(/^[\s\-—–·:：|丨]+/, '')
       .replace(/[\s\-—–|丨]+$/, '')
       .trim();
@@ -173,45 +323,106 @@ function parseTimestampLines(text, totalDuration) {
   })).filter((s) => s.to > s.from + 5);
 }
 
-// LRC → [{ from, to, text }]：支持一行多时间标签，to 取下一行起点
+// LRC → [{ from, to, text }]：支持一行多时间标签、[offset:±ms]、[mm:ss:xx]，to 取下一严格更大起点
+const LRC_TIME_RE = /\[(\d+):(\d+(?:[.:]\d+)?)\]/g;
+const LRC_META_RE = /^\[(ti|ar|al|by|offset|re|ve|length):([^\]]*)\]$/i;
 function parseLrc(lrc) {
   const out = [];
+  let offsetSec = 0;
   String(lrc || '').split(/\r?\n/).forEach((raw) => {
-    const text = raw.replace(/\[[^\]]*\]/g, '').trim();
+    const trimmed = raw.trim();
+    if (!trimmed) return;
+    const meta = trimmed.match(LRC_META_RE);
+    if (meta) {
+      if (meta[1].toLowerCase() === 'offset') {
+        const ms = Number(meta[2].trim());
+        if (Number.isFinite(ms)) offsetSec = ms / 1000;
+      }
+      return;
+    }
+    const times = [];
+    let match;
+    LRC_TIME_RE.lastIndex = 0;
+    while ((match = LRC_TIME_RE.exec(raw)) !== null) {
+      const min = +match[1];
+      const secStr = match[2].replace(':', '.');
+      const sec = parseFloat(secStr);
+      if (Number.isFinite(min) && Number.isFinite(sec)) times.push(min * 60 + sec);
+    }
+    if (!times.length) return;
+    const text = decodeHtmlEntities(raw.replace(LRC_TIME_RE, '').trim());
     if (!text) return;
-    (raw.match(/\[[^\]]*\]/g) || []).forEach((tag) => {
-      const m = tag.match(/\[(\d+):(\d+(?:\.\d+)?)\]/);
-      if (m) out.push({ from: (+m[1]) * 60 + parseFloat(m[2]), text });
-    });
+    for (let i = 0; i < times.length; i++) out.push({ from: Math.max(0, times[i] - offsetSec), text });
   });
   out.sort((a, b) => a.from - b.from);
-  return out.map((l, i) => ({
-    from: l.from,
-    to: i + 1 < out.length ? out[i + 1].from : l.from + 6,
-    text: l.text,
-  }));
+  return out.map((l, i) => {
+    let nextFrom = l.from + 6;
+    for (let j = i + 1; j < out.length; j++) {
+      if (out[j].from > l.from) { nextFrom = out[j].from; break; }
+    }
+    return { from: l.from, to: nextFrom, text: l.text };
+  });
 }
 
-function streamUrl(item) {
+function cdnPriority(url) {
+  const m = /^https:\/\/([^/:?#]+)/i.exec(url);
+  const host = m ? m[1].toLowerCase() : '';
+  if (!host) return 4;
+  // B 站海外 Akamai 镜像（mirrorakam / akamaized.net）在大陆及部分网络频繁返回 403，优先用 bilivideo 镜像。
+  if (host.includes('akamaized.net') || host.includes('mirrorakam')) return 3;
+  if (host === 'bilivideo.com' || host.endsWith('.bilivideo.com') || host === 'bilivideo.cn' || host.endsWith('.bilivideo.cn')) return 0;
+  if (host === 'acgvideo.com' || host.endsWith('.acgvideo.com')) return 1;
+  return 2;
+}
+
+function streamUrls(item) {
   const values = [item?.baseUrl, item?.base_url, item?.url, ...(item?.backupUrl || item?.backup_url || [])];
+  const seen = new Set();
+  const list = [];
   for (const value of values) {
     if (typeof value !== 'string') continue;
     const url = value.replace(/^\/\//, 'https://').replace(/^http:/, 'https:');
-    if (/^https:\/\/[^\s/]+(?:[/:?#]|$)/.test(url)) return url;
+    if (!/^https:\/\/[^\s/]+(?:[/:?#]|$)/.test(url) || seen.has(url)) continue;
+    seen.add(url);
+    list.push({ url, prio: cdnPriority(url), idx: list.length });
   }
-  return null;
+  list.sort((a, b) => a.prio - b.prio || a.idx - b.idx);
+  return list.map((entry) => entry.url);
 }
 
-function audioAddress(data, quality) {
-  if (!data) return null;
+function streamUrl(item) {
+  return streamUrls(item)[0] || null;
+}
+
+function audioAddresses(data, quality) {
+  if (!data) return [];
+  const seen = new Set();
+  const out = [];
+  const pushItem = (item) => {
+    for (const url of streamUrls(item)) {
+      if (seen.has(url)) continue;
+      seen.add(url);
+      out.push(url);
+    }
+  };
   if (quality >= 2 && data.dash?.flac?.display !== false) {
-    const lossless = streamUrl(data.dash?.flac?.audio);
-    if (lossless) return lossless;
+    pushItem(data.dash?.flac?.audio);
   }
   const audios = (Array.isArray(data.dash?.audio) ? data.dash.audio : [])
     .filter(item => streamUrl(item)).sort((a, b) => Number(b.bandwidth || 0) - Number(a.bandwidth || 0));
-  const audio = quality === 0 ? audios[audios.length - 1] : audios[0];
-  return streamUrl(audio) || streamUrl(data.durl?.[0]);
+  if (audios.length) {
+    const primary = quality === 0 ? audios[audios.length - 1] : audios[0];
+    pushItem(primary);
+    // 备选音轨兜底：主码率全部镜像失败时可平滑回退到另一档音频流
+    const alternate = quality === 0 ? audios[0] : audios[1];
+    if (alternate && alternate !== primary) pushItem(alternate);
+  }
+  pushItem(data.durl?.[0]);
+  return out.slice(0, 6);
+}
+
+function audioAddress(data, quality) {
+  return audioAddresses(data, quality)[0] || null;
 }
 
 async function resolvePlayResponse(query, select) {
@@ -237,11 +448,13 @@ async function videoManifest(bvid, cid, force = false) {
   if (cached && Date.now() - cached.time < 4 * 60 * 1000) return cached.promise;
   const promise = (async () => {
     // DASH 才能稳定取得 1080P 及以上视频；4048 = DASH + 4K + 杜比视界 + 8K + AV1。
-    const q = `bvid=${encodeURIComponent(bvid)}&cid=${cid}&qn=127&fnver=0&fnval=4048&fourk=1`;
+    const q = `bvid=${encodeURIComponent(bvid)}&cid=${encodeURIComponent(cid)}&qn=127&fnver=0&fnval=4048&fourk=1`;
     return resolvePlayResponse(q, data => data && availableVideoQualities(data).length ? data : null);
   })();
+  videoManifestCache.delete(key);
   videoManifestCache.set(key, { time: Date.now(), promise });
-  promise.catch(() => videoManifestCache.delete(key));
+  if (videoManifestCache.size > 32) videoManifestCache.delete(videoManifestCache.keys().next().value);
+  promise.catch(() => { if (videoManifestCache.get(key)?.promise === promise) videoManifestCache.delete(key); });
   return promise;
 }
 
@@ -250,24 +463,36 @@ function playableDashVideos(data) {
   // Chromium/Electron 对 AVC/H.264 最稳定；避免误选 HEVC/AV1 后报像素格式不支持。
   const avc = videos.filter((item) => Number(item.codecid) === 7 || /^avc1/i.test(item.codecs || ''));
   if (avc.length) return avc;
-  const probe = document.createElement('video');
+  if (typeof document === 'undefined') return [];
+  if (!_probeVideo) _probeVideo = document.createElement('video');
   return videos.filter((item) => {
     const codec = item.codecs || '';
-    return codec && probe.canPlayType(`video/mp4; codecs="${codec}"`) !== '';
+    return codec && _probeVideo.canPlayType(`video/mp4; codecs="${codec}"`) !== '';
   });
 }
 
-function availableVideoQualities(data) {
-  const streams = playableDashVideos(data);
-  const streamIds = new Set(streams.map((item) => Number(item.id)));
+function availableVideoQualities(data, streams = playableDashVideos(data)) {
   const formats = new Map((data.support_formats || []).map((item) => [Number(item.quality), item]));
-  return [...streamIds].sort((a, b) => b - a).map((quality) => {
+  const streamIds = new Set(streams.map((item) => Number(item.id)));
+  if (streamIds.size) {
+    return [...streamIds].sort((a, b) => b - a).map((quality) => {
+      const format = formats.get(quality) || {};
+      return {
+        quality,
+        label: format.new_description || format.display_desc || VIDEO_QUALITY_NAMES[quality] || `${quality}P`,
+      };
+    });
+  }
+  // 极少数稿件仅返回 durl 合体 MP4（无 dash.video），作为兜底清晰度保留原视频可播性。
+  if (streamUrl(data?.durl?.[0])) {
+    const quality = Number(data.quality) || 64;
     const format = formats.get(quality) || {};
-    return {
+    return [{
       quality,
       label: format.new_description || format.display_desc || VIDEO_QUALITY_NAMES[quality] || `${quality}P`,
-    };
-  });
+    }];
+  }
+  return [];
 }
 
 /* ---------- MixSplitR Transition 模式：novelty 能量跃迁检测 ----------
@@ -277,31 +502,45 @@ function availableVideoQualities(data) {
 const SPLIT_DB_FLOOR = -120; // 源码 _DBFS_FLOOR
 const splitClamp = (v, lo, hi) => Math.max(lo, Math.min(hi, v));
 
-// 细粒度能量包络：50ms 帧 / 50ms hop 的均方能量（等效源码毫秒级 _window_dbfs 的分辨率）
+// 细粒度能量包络：50ms 帧 / 50ms hop 的均方能量 + Float64 前缀和（使任意窗口查询 O(1)）
 function splitBuildEnvelope(pcm, rate) {
   const hop = 0.05;
   const frame = Math.max(1, Math.round(rate * hop));
   const n = Math.floor(pcm.length / frame);
   const e = new Float32Array(n);
+  const prefix = new Float64Array(n + 1);
+  const invScale = 1 / (32768 * 32768 * Math.ceil(frame / 2));
+  let acc = 0;
   for (let i = 0; i < n; i++) {
     const base = i * frame;
+    const end = base + frame;
     let sum = 0;
-    for (let j = 0; j < frame; j += 2) { const v = pcm[base + j] / 32768; sum += v * v; }
-    e[i] = sum / Math.ceil(frame / 2);
+    for (let j = base; j < end; j += 2) { const v = pcm[j]; sum += v * v; }
+    const energy = sum * invScale;
+    e[i] = energy;
+    acc += energy;
+    prefix[i + 1] = acc;
   }
-  return { e, hop, total: pcm.length / rate };
+  return { e, prefix, hop, total: pcm.length / rate };
 }
 
-// 等效 _window_dbfs：center ± halfWindowMs 内的平均能量 → dBFS
+// 等效 _window_dbfs：center ± halfWindowMs 内的平均能量 → dBFS（前缀和 O(1)）
 function splitWindowDb(env, centerSec, halfWindowMs = 160) {
-  const lo = Math.max(0, centerSec - halfWindowMs / 1000);
-  const hi = Math.min(env.total, centerSec + halfWindowMs / 1000);
+  const half = halfWindowMs * 0.001;
+  const lo = centerSec > half ? centerSec - half : 0;
+  const hi = centerSec + half < env.total ? centerSec + half : env.total;
   if (hi <= lo) return SPLIT_DB_FLOOR;
   const i0 = Math.floor(lo / env.hop);
-  const i1 = Math.min(env.e.length, Math.ceil(hi / env.hop));
+  let i1 = Math.ceil(hi / env.hop);
+  if (i1 > env.e.length) i1 = env.e.length;
   if (i1 <= i0) return SPLIT_DB_FLOOR;
-  let sum = 0;
-  for (let i = i0; i < i1; i++) sum += env.e[i];
+  let sum;
+  if (env.prefix) {
+    sum = env.prefix[i1] - env.prefix[i0];
+  } else {
+    sum = 0;
+    for (let i = i0; i < i1; i++) sum += env.e[i];
+  }
   const mean = sum / (i1 - i0);
   return mean > 1e-12 ? 10 * Math.log10(mean) : SPLIT_DB_FLOOR;
 }
@@ -337,20 +576,27 @@ function splitMacroNoveltyScore(env, pointSec) {
   return splitClamp((medDelta * 0.50 + wideDelta * 0.25 + macroSlope * 0.25) / 10, 0, 2);
 }
 
-// 等效 _essentia_proximity_support（assist 换成静音锚点）：高斯衰减累积，半径 1.8s
+// 等效 _essentia_proximity_support（assist 换成静音锚点）：二分定位 + 高斯衰减累积，半径 1.8s
 function splitAssistSupport(pointSec, assistPoints, radiusSec = 1.8) {
   if (!assistPoints || !assistPoints.length) return 0;
   const radius = Math.max(0.1, radiusSec);
   const sigma = Math.max(0.08, radius * 0.45);
+  const invTwoSigmaSq = 1 / (2 * sigma * sigma);
   let support = 0;
   const lower = pointSec - radius;
   const upper = pointSec + radius;
-  for (const item of assistPoints) {
+  let lo = 0, hi = assistPoints.length;
+  while (lo < hi) {
+    const mid = (lo + hi) >>> 1;
+    if (assistPoints[mid].point < lower) lo = mid + 1;
+    else hi = mid;
+  }
+  for (let i = lo; i < assistPoints.length; i++) {
+    const item = assistPoints[i];
     const point = item.point;
-    if (point < lower) continue;
     if (point > upper) break;
-    const d = Math.abs(point - pointSec);
-    support += item.confidence * Math.exp(-(d * d) / (2 * sigma * sigma));
+    const d = point - pointSec;
+    support += item.confidence * Math.exp(-(d * d) * invTwoSigmaSq);
   }
   return splitClamp(support, 0, 2);
 }
@@ -400,11 +646,17 @@ function splitDetectNoveltyPoints(env, assistPoints, minSegmentSec = 30) {
     });
   }
   if (samples.length < 5) return [];
-  const raw = samples.map((s) => s.score);
-  const peakScore = Math.max(...raw);
+  const raw = new Float64Array(samples.length);
+  let peakScore = -Infinity, sumScore = 0;
+  for (let i = 0; i < samples.length; i++) {
+    const sc = samples[i].score;
+    raw[i] = sc;
+    if (sc > peakScore) peakScore = sc;
+    sumScore += sc;
+  }
   if (peakScore <= 0) return [];
-  const ordered = [...raw].sort((a, b) => a - b);
-  const mean = raw.reduce((a, b) => a + b, 0) / raw.length;
+  const ordered = Float64Array.from(raw).sort();
+  const mean = sumScore / raw.length;
   const quantile = (f) => ordered[Math.max(0, Math.min(ordered.length - 1, Math.floor(ordered.length * f)))];
   // 邻域半径随预期段长缩放：min_seg=30、step=0.5 → ±3s
   const radius = Math.max(2, Math.min(6, Math.round(minSeg / (step * 8))));
@@ -613,6 +865,7 @@ function splitRefineBoundaries(env, segments, assistPoints, minSegmentSec = 30) 
     prev.end = bestCandidate;
     curr.start = bestCandidate;
     curr.boundaryConfidence = Math.round(bestConf * 1000) / 1000;
+    curr.confidence = curr.boundaryConfidence;
   }
   return segments;
 }
@@ -622,8 +875,16 @@ function splitRefineBoundaries(env, segments, assistPoints, minSegmentSec = 30) 
 function splitMergeWeakBoundaries(segments, assistPoints, minSegmentSec = 30) {
   if (segments.length < 3) return segments;
   const assistSecs = (assistPoints || []).map((p) => p.point).sort((a, b) => a - b);
-  const hasAssistSupport = (boundarySec) =>
-    assistSecs.some((s) => Math.abs(s - boundarySec) <= 4);
+  const hasAssistSupport = (boundarySec) => {
+    if (!assistSecs.length) return false;
+    let lo = 0, hi = assistSecs.length;
+    while (lo < hi) {
+      const mid = (lo + hi) >>> 1;
+      if (assistSecs[mid] < boundarySec - 4) lo = mid + 1;
+      else hi = mid;
+    }
+    return lo < assistSecs.length && assistSecs[lo] <= boundarySec + 4;
+  };
   const values = segments.slice(1).map((s) => splitClamp(s.boundaryConfidence || 0, 0, 1));
   let weakFloor = 0.34;
   if (values.length) {
@@ -767,52 +1028,271 @@ const api = {
       : `biu-media://stream/?url=${encodeURIComponent(url)}`;
   },
 
-  // 音乐区排行（首页推荐流不可用时的兜底列表）
-  async ranking() {
+  coverUrl: optimizedCoverUrl,
+
+  // 音乐区排行（首页推荐流不可用时的兜底列表，与手机端一致支持匿名 -352 回退）
+  async ranking(options = {}) {
     if (!hasBridge) return mockTracks();
-    const data = await jget('https://api.bilibili.com/x/web-interface/ranking/v2?rid=3&ps=20');
-    return (data.list || []).map(toTrack);
+    const rid = options.music === false ? 0 : 3;
+    try {
+      const data = await jget(`https://api.bilibili.com/x/web-interface/ranking/v2?rid=${rid}&ps=100`, options);
+      return (data.list || []).map(toTrack);
+    } catch (error) {
+      if (options.signal?.aborted || Number(error.code) !== -352) throw error;
+      const data = await jget(`https://api.bilibili.com/x/web-interface/ranking/region?rid=${rid}&day=3&original=0`, options);
+      return (Array.isArray(data) ? data : data.list || []).map(toTrack);
+    }
   },
 
-  // 首页真实推荐信息流：沿用 PiliPlus 的 WBI Web 推荐参数，再以视频详情严格筛选音乐分区。
-  async recommendMusic(freshIdx = 0, limit = 12, mode = 'music') {
-    if (!hasBridge) return mockTracks().slice(0, limit);
-    const result = [];
-    const seen = new Set();
-    for (let page = 0; page < 3 && result.length < limit; page += 1) {
-      const index = freshIdx + page;
-      const query = new URLSearchParams({
-        version: '1', feed_version: 'V8', homepage_ver: '1', ps: '20',
-        fresh_idx: String(index), brush: String(index), fresh_type: '4',
-      });
-      const request = () => jget(
-        'https://api.bilibili.com/x/web-interface/wbi/index/top/feed/rcmd?' + query,
-        { wbi: true });
-      let data;
-      try { data = await request(); }
-      catch { await new Promise((resolve) => setTimeout(resolve, 400)); data = await request(); }
-      const candidates = (data.item || []).filter((item) =>
-        item.goto === 'av' && item.bvid && item.owner && !seen.has(item.bvid));
-      candidates.forEach((item) => seen.add(item.bvid));
-      if (mode === 'all') {
-        result.push(...candidates.map((item) => recommendationToTrack(item, item)));
-        continue;
-      }
+  async relatedVideos(bvid, opts = {}) {
+    if (!hasBridge || !bvid) return [];
+    const data = await jget('https://api.bilibili.com/x/web-interface/archive/related?bvid=' + encodeURIComponent(bvid), opts);
+    const seen = new Set([bvid]);
+    return (Array.isArray(data) ? data : []).filter((item) => {
+      if (!item?.bvid || seen.has(item.bvid)) return false;
+      seen.add(item.bvid);
+      return true;
+    }).map(toTrack);
+  },
 
-      // 小批量补取分区字段，既保持推荐顺序，也避免同时发出大量详情请求。
-      for (let offset = 0; offset < candidates.length && result.length < limit; offset += 5) {
-        const batch = candidates.slice(offset, offset + 5);
-        const details = await Promise.all(batch.map((item) =>
-          api.view(item.bvid).catch(() => null)));
-        batch.forEach((item, i) => {
-          const detail = details[i];
-          if (detail && isMusicPartition(detail)) {
-            result.push(recommendationToTrack(item, detail));
-          }
-        });
+  async personalizedRecommendations(freshIdx = 0, limit = 30, opts = {}) {
+    if (!hasBridge) return mockTracks().slice(0, limit);
+    const index = Math.max(0, Number(freshIdx) || 0);
+    const query = new URLSearchParams({
+      version: '1', feed_version: 'V8', homepage_ver: '1',
+      ps: String(Math.min(30, Math.max(1, limit))),
+      fresh_idx: String(index), brush: String(index), fresh_type: '4',
+    });
+    const request = () => jget(
+      'https://api.bilibili.com/x/web-interface/wbi/index/top/feed/rcmd?' + query,
+      { ...opts, wbi: true });
+    let data;
+    try { data = await request(); }
+    catch (error) {
+      if (opts.signal?.aborted || opts.retry === false) throw error;
+      await new Promise((resolve) => setTimeout(resolve, 400));
+      data = await request();
+    }
+    const seen = new Set();
+    return (data.item || [])
+      .filter((item) => {
+        if (item.goto !== 'av' || !item.bvid || !item.owner || seen.has(item.bvid)) return false;
+        seen.add(item.bvid);
+        return true;
+      })
+      .slice(0, Math.max(1, limit))
+      .map((item) => recommendationToTrack(item, item));
+  },
+
+  async musicRecommendations(candidates, onBatch, opts = {}) {
+    const music = [], unknown = [];
+    const publish = (item, detail) => {
+      if (opts.signal?.aborted || !isMusicPartition(detail)) return;
+      const track = {
+        ...item,
+        aid: detail.aid || item.aid,
+        cid: detail.cid || item.cid,
+        mid: detail.owner?.mid || item.mid,
+        tid: detail.tid,
+        tags: detail.tags || item.tags || [],
+        desc: String(detail.desc || item.desc || '').slice(0, 1500),
+        tname: detail.tname || '音乐',
+      };
+      music.push(track);
+      onBatch?.([track]);
+    };
+    for (const item of candidates) {
+      if (item.tid || item.tname) publish(item, item);
+      else {
+        const cached = readViewCache(item.bvid);
+        if (cached) publish(item, cached);
+        else unknown.push(item);
       }
     }
-    return result.slice(0, limit);
+    const concurrency = Math.min(2, opts.detailConcurrency || 2);
+    for (let offset = 0; offset < unknown.length; offset += concurrency) {
+      if (opts.signal?.aborted) throw Object.assign(new Error('推荐请求已取消'), { name: 'AbortError' });
+      if (opts.shouldStop?.()) break;
+      if (Date.now() < bgViewLimitedUntil) {
+        if (!music.length) throw Object.assign(new Error('HTTP 412'), { status: 412 });
+        break;
+      }
+      const batch = unknown.slice(offset, offset + concurrency);
+      const failures = [];
+      let rateLimited = false;
+      await Promise.all(batch.map(async (item) => {
+        if (opts.shouldStop?.()) return;
+        try {
+          const detail = await fetchBackgroundView(item.bvid, opts);
+          publish(item, detail);
+        } catch (error) {
+          if (error && (error.status === 412 || error.status === 429)) rateLimited = true;
+          failures.push(error);
+        }
+      }));
+      if (rateLimited || failures.length === batch.length) {
+        if (!music.length && failures.length) throw failures[0];
+        break;
+      }
+    }
+    if (opts.signal?.aborted) throw Object.assign(new Error('推荐请求已取消'), { name: 'AbortError' });
+    return music;
+  },
+
+  // 与手机端一致：Web 推荐每页 ps=30；已有分区命中直接流式吐出，未知视频详情经全局限速门控防 412。
+  async homeRecommendations(page = 0, limit = 30, { music = false, onBatch, onPageLoaded, signal, shouldStop } = {}) {
+    if (!hasBridge) return mockTracks().slice(0, limit);
+    const opts = { signal, timeout: 6000, retry: false, detailConcurrency: 2, shouldStop };
+    if (signal?.aborted) throw Object.assign(new Error('推荐请求已取消'), { name: 'AbortError' });
+    const items = await api.personalizedRecommendations(page, limit, opts);
+    if (signal?.aborted) throw Object.assign(new Error('推荐请求已取消'), { name: 'AbortError' });
+    onPageLoaded?.();
+    const confirmed = music ? items.filter(isMusicPartition) : [];
+    if (confirmed.length) { onBatch?.(confirmed); return confirmed; }
+    if (!music) { onBatch?.(items); return items; }
+    return api.musicRecommendations(items, onBatch, opts);
+  },
+
+  // 相关视频自带完整分区字段，音乐种子可直接高频补出大量已确认音乐推荐（零 view 请求，不触发 412）。
+  async homeRelatedRecommendations(bvid, { music = false, onBatch, signal, shouldStop } = {}) {
+    if (!hasBridge || !bvid) return [];
+    const opts = { signal, timeout: 6000, detailConcurrency: 2, shouldStop };
+    if (signal?.aborted) throw Object.assign(new Error('推荐请求已取消'), { name: 'AbortError' });
+    const items = await api.relatedVideos(bvid, opts);
+    if (signal?.aborted) throw Object.assign(new Error('推荐请求已取消'), { name: 'AbortError' });
+    const confirmed = music ? items.filter(isMusicPartition) : [];
+    if (confirmed.length) { onBatch?.(confirmed); return confirmed; }
+    if (!music) { onBatch?.(items); return items; }
+    return api.musicRecommendations(items, onBatch, opts);
+  },
+
+  // 首页并发流式推荐引擎：对齐手机端 HomeScreen + 全局 view 限速防 412 + 相关音乐视频高速扩展
+  async recommendMusic(freshIdx = 0, limit = 30, mode = 'music', opts = {}) {
+    if (!hasBridge) return mockTracks().slice(0, limit);
+    const target = Math.max(1, Number(limit) || 30);
+    const pageSize = 30;
+    const maxPages = Math.max(1, Number(opts.maxPages) || 12);
+    const music = mode !== 'all';
+    const seen = new Set(Array.isArray(opts.exclude) ? opts.exclude : []);
+    const result = [];
+    let cursor = Math.max(0, Number(freshIdx) || 0);
+    let attempts = 0, metadataFailures = 0, stopped = false, timedOut = false;
+    const externalSignal = opts.signal;
+    const localListeners = new Set();
+    const pagesSignal = {
+      aborted: Boolean(externalSignal?.aborted),
+      addEventListener(_type, fn) { localListeners.add(fn); },
+      removeEventListener(_type, fn) { localListeners.delete(fn); },
+    };
+    const abortPages = () => {
+      if (pagesSignal.aborted) return;
+      pagesSignal.aborted = true;
+      for (const fn of [...localListeners]) fn();
+      localListeners.clear();
+    };
+    if (externalSignal) externalSignal.addEventListener('abort', abortPages, { once: true });
+    const deadline = setTimeout(() => { timedOut = true; abortPages(); }, opts.deadlineMs || 18000);
+
+    const relatedSeeds = new Set();
+    const relatedTasks = [];
+    let hasEmitted = false;
+    let pendingEmit = [];
+    let emitTimer = null;
+    const shouldStop = () => pagesSignal.aborted || result.length >= target;
+    const flushEmit = () => {
+      if (emitTimer) { clearTimeout(emitTimer); emitTimer = null; }
+      if (!pendingEmit.length || pagesSignal.aborted) { pendingEmit = []; return; }
+      const chunk = pendingEmit;
+      pendingEmit = [];
+      hasEmitted = true;
+      opts.onBatch?.(chunk);
+    };
+    const append = (items) => {
+      if (pagesSignal.aborted || !Array.isArray(items) || !items.length) return;
+      const fresh = [];
+      for (const track of items) {
+        if (!track?.bvid || seen.has(track.bvid)) continue;
+        seen.add(track.bvid);
+        result.push(track);
+        fresh.push(track);
+      }
+      if (!fresh.length || !opts.onBatch) return;
+      pendingEmit.push(...fresh);
+      // 首批立即提交保证零延迟出图；后续增量合并成小批（>=6 条或 60ms），避免滚动中频繁重渲染。
+      if (!hasEmitted || pendingEmit.length >= 6) flushEmit();
+      else if (!emitTimer) emitTimer = setTimeout(flushEmit, 60);
+    };
+    const fetchRelated = async (bvid) => {
+      try {
+        const items = await api.homeRelatedRecommendations(bvid, {
+          music, onBatch: append, signal: pagesSignal, shouldStop,
+        });
+        append(items);
+      } catch { /* 可选相关扩展失败不影响主信息流 */ }
+    };
+    const enqueueRelatedSeeds = (bvids, maxSeeds = 3) => {
+      if (pagesSignal.aborted || !Array.isArray(bvids)) return;
+      for (const bvid of bvids) {
+        if (relatedSeeds.size >= maxSeeds || result.length >= target) break;
+        if (!bvid || relatedSeeds.has(bvid)) continue;
+        relatedSeeds.add(bvid);
+        relatedTasks.push(fetchRelated(bvid));
+      }
+    };
+    const appendRecommendations = (items) => {
+      append(items);
+      if (pagesSignal.aborted || !Array.isArray(items) || !items.length) return;
+      enqueueRelatedSeeds(items.map((item) => item?.bvid), 3);
+    };
+    const fetchPage = async () => {
+      const page = cursor++;
+      attempts += 1;
+      opts.onPageAdvance?.(cursor);
+      let pageLoaded = false;
+      try {
+        const items = await api.homeRecommendations(page, pageSize, {
+          music,
+          onBatch: appendRecommendations,
+          onPageLoaded: () => { pageLoaded = true; },
+          signal: pagesSignal,
+          shouldStop,
+        });
+        if (pagesSignal.aborted) return;
+        metadataFailures = 0;
+        appendRecommendations(items);
+      } catch (err) {
+        if (pagesSignal.aborted) return;
+        if (err && (err.status === 412 || err.status === 429)) {
+          stopped = true;
+          if (music && Array.isArray(opts.seedBvids) && opts.seedBvids.length) {
+            enqueueRelatedSeeds(opts.seedBvids, 3);
+          }
+          return;
+        }
+        if (!pageLoaded || ++metadataFailures >= 2) stopped = true;
+      }
+    };
+    const worker = async () => {
+      while (!stopped && !pagesSignal.aborted && result.length < target && attempts < maxPages) {
+        await fetchPage();
+      }
+    };
+    try {
+      const workerCount = music ? 2 : 3;
+      await Promise.all(Array.from({ length: workerCount }, () => worker()));
+      // 音乐模式下若主推流命中稀少且已有外部音乐种子，补一次相关视频扩展（自带 tid/cid，零 view 请求）。
+      if (music && !pagesSignal.aborted && result.length < target && Array.isArray(opts.seedBvids) && opts.seedBvids.length) {
+        enqueueRelatedSeeds(opts.seedBvids, 4);
+      }
+      if (!pagesSignal.aborted && relatedTasks.length) await Promise.all(relatedTasks);
+      flushEmit();
+    } finally {
+      if (emitTimer) { clearTimeout(emitTimer); emitTimer = null; }
+      clearTimeout(deadline);
+      if (externalSignal) externalSignal.removeEventListener('abort', abortPages);
+    }
+    if (timedOut && !result.length) throw new Error('首页推荐请求超时，请重试');
+    return result;
   },
 
   // B 站全分区视频搜索（不限定音乐分区，也不按时长排除短视频）。
@@ -851,10 +1331,10 @@ const api = {
       .filter((u) => u.mid && u.uname)
       .map((u) => ({
         mid: u.mid,
-        name: String(u.uname).replace(/<[^>]+>/g, ''),
+        name: stripEm(u.uname),
         fans: u.fans || 0,
         videos: u.videos || 0,
-        sign: u.usign || '',
+        sign: decodeHtmlEntities(u.usign || ''),
         pic: absImg(u.upic),
       }));
     return { list, numPages: data.numPages || 1 };
@@ -963,18 +1443,11 @@ const api = {
     const vlist = (data.list && data.list.vlist) || [];
     return {
       total: (data.page && data.page.count) || 0,
-      list: vlist.filter((v) => v.bvid).map((v) => {
-        // length 为 "mm:ss" / "hh:mm:ss" 文本
-        const parts = String(v.length || '0:0').split(':').map(Number);
-        const duration = parts.length === 3
-          ? parts[0] * 3600 + parts[1] * 60 + parts[2]
-          : parts[0] * 60 + (parts[1] || 0);
-        return {
-          bvid: v.bvid, aid: v.aid, cid: 0,
-          title: v.title, up: v.author || '',
-          duration, pic: absImg(v.pic),
-        };
-      }),
+      list: vlist.filter((v) => v.bvid).map((v) => ({
+        bvid: v.bvid, aid: v.aid, cid: 0,
+        title: stripEm(v.title), up: v.author || '',
+        duration: parseDur(v.length), pic: absImg(v.pic),
+      })),
     };
   },
 
@@ -1013,10 +1486,44 @@ const api = {
     return { list, offset: data.offset || '', hasMore: !!data.has_more };
   },
 
-  // 视频详情：cid / aid / pic / owner / pages / stat
-  async view(bvid) {
-    if (!hasBridge) return null;
-    return jget('https://api.bilibili.com/x/web-interface/view?bvid=' + encodeURIComponent(bvid));
+  // 视频详情：cid / aid / pic / owner / pages / stat（同 bvid 并发去重 + 短时 LRU 缓存，force 可强制刷新；
+  // 极少数 412/429 风控时回退 /x/player/pagelist 保证 cid 解析不断链）
+  async view(bvid, opts = {}) {
+    if (!hasBridge || !bvid) return null;
+    if (!opts?.force) {
+      const cached = readViewCache(bvid);
+      if (cached) return cached;
+      if (viewPending.has(bvid)) return viewPending.get(bvid);
+    }
+    const req = (async () => {
+      try {
+        const detail = await jget('https://api.bilibili.com/x/web-interface/view?bvid=' + encodeURIComponent(bvid));
+        writeViewCache(bvid, detail);
+        return detail;
+      } catch (err) {
+        if (err && (err.status === 412 || err.status === 429)) {
+          const pages = await jget('https://api.bilibili.com/x/player/pagelist?bvid=' + encodeURIComponent(bvid)).catch(() => null);
+          if (Array.isArray(pages) && pages[0]?.cid) {
+            const fallback = { bvid, cid: pages[0].cid, duration: pages[0].duration || 0, pages };
+            writeViewCache(bvid, fallback);
+            return fallback;
+          }
+        }
+        throw err;
+      }
+    })().finally(() => { if (viewPending.get(bvid) === req) viewPending.delete(bvid); });
+    if (!opts?.force) viewPending.set(bvid, req);
+    return req;
+  },
+
+  // 播放地址候选（已按 CDN 稳定性排序：优先 bilivideo，Akamai 置后，并保留备选音轨与 durl 兜底）
+  async playUrls(bvid, cid, quality = 1) {
+    if (!hasBridge) return [];
+    const q = `bvid=${encodeURIComponent(bvid)}&cid=${encodeURIComponent(cid)}&fnval=16&fourk=1`;
+    return resolvePlayResponse(q, (data) => {
+      const urls = audioAddresses(data, quality);
+      return urls.length ? urls : null;
+    });
   },
 
   // 播放地址：优先 dash 音频，退化 durl
@@ -1024,8 +1531,8 @@ const api = {
   // quality: 0 标准(最低码率) 1 高品(最高码率) 2 无损(优先 flac，需登录/大会员)
   async playUrl(bvid, cid, quality = 1) {
     if (!hasBridge) return null;
-    const q = `bvid=${encodeURIComponent(bvid)}&cid=${cid}&fnval=16&fourk=1`;
-    return resolvePlayResponse(q, data => audioAddress(data, quality));
+    const urls = await api.playUrls(bvid, cid, quality);
+    return urls[0] || null;
   },
 
   // 返回当前账号、当前稿件真正拿得到且具有视频流的清晰度档位。
@@ -1034,17 +1541,33 @@ const api = {
     return availableVideoQualities(await videoManifest(bvid, cid, force));
   },
 
-  // 原视频地址：1080P 以上使用 DASH 的 AVC 视频轨，声音沿用播放器现有音频轨。
+  // 原视频地址：1080P 以上使用 DASH 的 AVC 视频轨，声音沿用播放器现有音频轨；无 DASH 时回退 durl 合体流。
   async videoUrl(bvid, cid, quality = 80, force = false) {
     if (!hasBridge) return null;
     const data = await videoManifest(bvid, cid, force);
-    const qualities = availableVideoQualities(data);
+    const streams = playableDashVideos(data);
+    const qualities = availableVideoQualities(data, streams);
     if (!qualities.length) throw new Error('没有 Chromium 可播放的视频清晰度');
     const requested = Number(quality) || 80;
+    if (!streams.length && streamUrl(data?.durl?.[0])) {
+      const durl = data.durl[0];
+      const urls = streamUrls(durl);
+      return {
+        url: urls[0],
+        backups: urls.slice(1),
+        quality: qualities[0].quality,
+        label: qualities[0].label,
+        format: 'mp4',
+        codec: '',
+        separateAudio: false,
+        qualities,
+        requestedQuality: requested,
+      };
+    }
     const selectedQuality = qualities.some((item) => item.quality === requested)
       ? requested
       : (qualities.find((item) => item.quality <= requested) || qualities[qualities.length - 1]).quality;
-    const candidates = playableDashVideos(data)
+    const candidates = streams
       .filter((item) => Number(item.id) === selectedQuality)
       .sort((a, b) => {
         const aAvc = Number(a.codecid) === 7 || /^avc1/i.test(a.codecs || '') ? 1 : 0;
@@ -1053,9 +1576,10 @@ const api = {
       });
     const item = candidates[0];
     if (!item) throw new Error('所选清晰度没有可播放的视频轨');
+    const urls = streamUrls(item);
     return {
-      url: streamUrl(item),
-      backups: item.backup_url || item.backupUrl || [],
+      url: urls[0],
+      backups: urls.slice(1),
       quality: selectedQuality,
       label: (qualities.find((entry) => entry.quality === selectedQuality) || {}).label,
       format: 'dash',
@@ -1121,7 +1645,7 @@ const api = {
     if (!hasBridge || !bvid) throw new Error('当前环境不支持本地分析');
     const url = await api.playUrl(bvid, cid, 1); // 高品：识曲指纹需要更干净的声音
     if (!url) throw new Error('无法获取音频流');
-    const res = await fetch(url);
+    const res = await fetch(api.media(url));
     if (!res.ok || !res.body) throw new Error('音频下载失败（HTTP ' + res.status + '）');
     const total = +res.headers.get('content-length') || 0;
     const reader = res.body.getReader();
@@ -1136,46 +1660,104 @@ const api = {
     }
     const bytes = new Uint8Array(got);
     let off = 0;
-    chunks.forEach((c) => { bytes.set(c, off); off += c.length; });
+    for (let i = 0; i < chunks.length; i++) { bytes.set(chunks[i], off); off += chunks[i].length; }
+    chunks.length = 0;
     if (onProgress) onProgress('decode', 0);
-    const AC = window.OfflineAudioContext || window.webkitOfflineAudioContext;
-    const ctx = new AC(1, 1, 44100);
-    const audio = await ctx.decodeAudioData(bytes.buffer);
-    if (onProgress) onProgress('analyze', 0);
 
-    const sr = audio.sampleRate;
-    const chA = audio.getChannelData(0);
-    const chB = audio.numberOfChannels > 1 ? audio.getChannelData(1) : null;
-    const totalDur = duration || audio.duration;
-
-    // 整轨单声道 int16 @ 原始采样率（44.1/48k）：分段识曲的 clip 直接从这里截取，
-    // 避免「原始 → 24k → 48k」两次线性插值把指纹高频细节磨没（识曲链路见 identifySegmentAudio）。
-    // 超长视频（> ~2 小时）为控制内存不保留，识曲自动退回 24k 插值链路。
     const SRC_MAX_BYTES = 768 * 1024 * 1024;
-    let srcPcm = null;
-    if (audio.length * 2 <= SRC_MAX_BYTES) {
-      srcPcm = new Int16Array(audio.length);
-      for (let i = 0; i < audio.length; i++) {
-        const v = chB ? (chA[i] + chB[i]) / 2 : chA[i];
-        srcPcm[i] = Math.max(-1, Math.min(1, v)) * 32767;
-      }
+    let pcm, rate = 24000, srcPcm = null, sr = 44100, totalDur = duration || 0, peaks = null;
+    let decodedStream = null;
+    if (typeof window.splitDecodeAacStream === 'function') {
+      try {
+        const keepSrc = !duration || (duration * 48000 * 2 <= SRC_MAX_BYTES);
+        decodedStream = await window.splitDecodeAacStream(bytes, {
+          duration: duration || 0,
+          keepSrc,
+          onProgress: (ratio) => { if (onProgress) onProgress('decode', ratio); },
+        });
+      } catch { decodedStream = null; }
     }
+    if (decodedStream) {
+      if (onProgress) onProgress('analyze', 0);
+      pcm = decodedStream.pcm;
+      rate = decodedStream.rate;
+      srcPcm = decodedStream.srcPcm;
+      sr = decodedStream.srcRate;
+      totalDur = duration || decodedStream.duration;
+      const waveSrc = srcPcm || pcm;
+      const step = Math.max(1, Math.floor(waveSrc.length / 20000));
+      const bucketCount = Math.ceil(waveSrc.length / step);
+      peaks = new Float32Array(bucketCount);
+      let peakMax = 0;
+      for (let i = 0; i < bucketCount; i++) {
+        const start = i * step;
+        const end = Math.min(waveSrc.length, start + step);
+        let m = 0;
+        for (let j = start; j < end; j += 2) {
+          const v = waveSrc[j] < 0 ? -waveSrc[j] : waveSrc[j];
+          if (v > m) m = v;
+        }
+        peaks[i] = m;
+        if (m > peakMax) peakMax = m;
+      }
+      const norm = peakMax > 0 ? 1 / peakMax : 0;
+      for (let i = 0; i < bucketCount; i++) peaks[i] *= norm;
+    } else {
+      const AC = window.OfflineAudioContext || window.webkitOfflineAudioContext;
+      const ctx = new AC(1, 1, 44100);
+      const audio = await ctx.decodeAudioData(bytes.buffer);
+      if (onProgress) onProgress('analyze', 0);
 
-    // 混单声道 + 线性插值重采样到 24000Hz 的 int16 PCM
-    // （用于分切能量包络检测；无 srcPcm 时也作为识曲 clip 的兜底源）
-    const rate = 24000;
-    const pcmLen = Math.max(1, Math.round(audio.duration * rate));
-    const pcm = new Int16Array(pcmLen);
-    const ratio = sr / rate; // 每个输出采样对应源 PCM 的位置步进
-    for (let i = 0; i < pcmLen; i++) {
-      const pos = i * ratio;
-      const i0 = Math.floor(pos);
-      const i1 = Math.min(audio.length - 1, i0 + 1);
-      const frac = pos - i0;
-      let v0 = chA[i0];
-      let v1 = chA[i1];
-      if (chB) { v0 = (v0 + chB[i0]) / 2; v1 = (v1 + chB[i1]) / 2; }
-      pcm[i] = Math.max(-1, Math.min(1, v0 + (v1 - v0) * frac)) * 32767;
+      sr = audio.sampleRate;
+      const numCh = audio.numberOfChannels;
+      const channels = new Array(numCh);
+      for (let c = 0; c < numCh; c++) channels[c] = audio.getChannelData(c);
+      const invCh = 1 / numCh;
+      totalDur = duration || audio.duration;
+
+      if (audio.length * 2 <= SRC_MAX_BYTES) {
+        srcPcm = new Int16Array(audio.length);
+        for (let i = 0; i < audio.length; i++) {
+          let v = 0;
+          for (let c = 0; c < numCh; c++) v += channels[c][i];
+          v *= invCh;
+          srcPcm[i] = (v > 1 ? 1 : v < -1 ? -1 : v) * 32767;
+        }
+      }
+
+      const pcmLen = Math.max(1, Math.round(audio.duration * rate));
+      pcm = new Int16Array(pcmLen);
+      const ratio = sr / rate;
+      for (let i = 0; i < pcmLen; i++) {
+        const pos = i * ratio;
+        const i0 = Math.floor(pos);
+        const i1 = i0 + 1 < audio.length ? i0 + 1 : audio.length - 1;
+        const frac = pos - i0;
+        let v0 = 0, v1 = 0;
+        for (let c = 0; c < numCh; c++) { v0 += channels[c][i0]; v1 += channels[c][i1]; }
+        const s = (v0 + (v1 - v0) * frac) * invCh;
+        pcm[i] = (s > 1 ? 1 : s < -1 ? -1 : s) * 32767;
+      }
+
+      const step = Math.max(1, Math.floor(audio.length / 20000));
+      const bucketCount = Math.ceil(audio.length / step);
+      peaks = new Float32Array(bucketCount);
+      let peakMax = 0;
+      for (let i = 0; i < bucketCount; i++) {
+        const start = i * step;
+        const end = Math.min(audio.length, start + step);
+        let m = 0;
+        for (let j = start; j < end; j += 2) {
+          for (let c = 0; c < numCh; c++) {
+            const a = Math.abs(channels[c][j]);
+            if (a > m) m = a;
+          }
+        }
+        peaks[i] = m;
+        if (m > peakMax) peakMax = m;
+      }
+      const norm = peakMax > 1e-6 ? 1 / peakMax : 0;
+      for (let i = 0; i < bucketCount; i++) peaks[i] *= norm;
     }
 
     // —— 分切检测（按用户选择的 mode）——
@@ -1232,28 +1814,11 @@ const api = {
       to: Math.round(s.end * 10) / 10,
       name: '',
     }));
-
-    // MixSplitR 波形：步长 = 总采样/20000，每桶 max-abs，归一化到 [0,1]
-    const step = Math.max(1, Math.floor(audio.length / 20000));
-    const bucketCount = Math.ceil(audio.length / step);
-    const raw = new Float32Array(bucketCount);
-    let peakMax = 0;
-    for (let i = 0; i < bucketCount; i++) {
-      const start = i * step;
-      const end = Math.min(audio.length, start + step);
-      let m = 0;
-      for (let j = start; j < end; j += 2) {
-        const a = Math.abs(chA[j]);
-        if (a > m) m = a;
-        if (chB) { const b = Math.abs(chB[j]); if (b > m) m = b; }
-      }
-      raw[i] = m;
-      if (m > peakMax) peakMax = m;
+    if (segments.length > 60 && result.length) {
+      result[result.length - 1].to = Math.round(totalDur * 10) / 10;
     }
-    const peaks = new Float32Array(bucketCount);
-    const norm = peakMax > 1e-6 ? 1 / peakMax : 0;
-    for (let i = 0; i < bucketCount; i++) peaks[i] = raw[i] * norm;
 
+    // MixSplitR 波形：已在上文单次遍历降采样计算完成
     return { segs: result, pcm, rate, peaks, duration: totalDur, srcPcm, srcRate: sr };
   },
 
@@ -1278,11 +1843,12 @@ const api = {
     const song = list[0];
     let pic = null;
     try {
-      const r = await window.bili.get(
-        `https://music.163.com/api/song/detail/?id=${song.id}&ids=[${song.id}]`);
+      const id = encodeURIComponent(song.id);
+      const r = await withApiTimeout(window.bili.get(
+        `https://music.163.com/api/song/detail/?id=${id}&ids=[${id}]`), 8000);
       if (r.status === 200) {
         const s = (JSON.parse(r.body).songs || [])[0];
-        pic = s && s.album && s.album.picUrl ? s.album.picUrl.replace(/^http:/, 'https:') : null;
+        pic = absImg(s && s.album && s.album.picUrl);
       }
     } catch (e) { /* 封面失败不阻塞识别 */ }
     return { title: song.title, artist: song.artist, album: song.album, pic, source: 'netease', id: song.id };
@@ -1303,10 +1869,11 @@ const api = {
     const clipLen = Math.min(segDur, 25);
     // 网易云：优先从原始采样率源截取（单次高质量重采样，指纹细节最完整）
     const clip48 = await segmentClipFloat(hires, pcmInt16, segFrom, clipLen, 48000);
-    if (clip48) {
-      const probeFrom = clipLen > 10 ? 4 : 0; // 跳过段首淡入/说话，4s 起取 6s 探针
-      const probeLen = Math.min(6, clipLen);
-      log(`网易云识曲：截取 ${Math.round(clipLen)}s clip，探针 ${probeFrom}s 起 ${probeLen}s`);
+    if (clip48 && clip48.length >= 48000) {
+      const actualLen = clip48.length / 48000;
+      const probeFrom = actualLen > 10 ? 4 : 0; // 跳过段首淡入/说话，4s 起取 6s 探针
+      const probeLen = Math.min(6, actualLen - probeFrom);
+      log(`网易云识曲：截取 ${Math.round(actualLen)}s clip，探针 ${probeFrom}s 起 ${Math.round(probeLen)}s`);
       const hit = await api.neteaseIdentify(clip48.buffer, probeFrom, probeLen);
       if (hit) {
         log(`网易云命中：${hit.title}${hit.artist ? ' - ' + hit.artist : ''}`);
@@ -1339,8 +1906,8 @@ const api = {
     if (!hasBridge || !name) return [];
     const fetchNetease = async () => {
       try {
-        const r = await window.bili.get('https://music.163.com/api/search/get/web?s='
-          + encodeURIComponent(name) + `&type=1&limit=${limit}&offset=0`);
+        const r = await withApiTimeout(window.bili.get('https://music.163.com/api/search/get/web?s='
+          + encodeURIComponent(name) + `&type=1&limit=${limit}&offset=0`), 8000);
         if (r.status !== 200) return [];
         return (((JSON.parse(r.body).result || {}).songs) || []).map((s) => ({
           title: s.name,
@@ -1354,12 +1921,12 @@ const api = {
     };
     const fetchQQ = async () => {
       try {
-        const r = await window.bili.get('https://c.y.qq.com/soso/fcgi-bin/client_search_cp?w='
+        const r = await withApiTimeout(window.bili.get('https://c.y.qq.com/soso/fcgi-bin/client_search_cp?w='
           + encodeURIComponent(name) + `&format=json&p=1&n=${limit}&t=0`,
-          { referer: 'https://y.qq.com/' });
+          { referer: 'https://y.qq.com/' }), 8000);
         if (r.status !== 200) return [];
         const list = ((JSON.parse(r.body).data || {}).song || {}).list || [];
-        const clean = (v) => String(v || '').replace(/<[^>]+>/g, '').replace(/&amp;/g, '&').trim();
+        const clean = (v) => stripEm(v).trim();
         return list.map((s) => ({
           title: clean(s.songname),
           artist: (s.singer || []).map((a) => clean(a.name)).filter(Boolean).join('/'),
@@ -1384,11 +1951,12 @@ const api = {
     if (cand.pic) return cand.pic;
     if (cand.source === 'netease' && cand.id) {
       try {
-        const r = await window.bili.get(
-          `https://music.163.com/api/song/detail/?id=${cand.id}&ids=[${cand.id}]`);
+        const id = encodeURIComponent(cand.id);
+        const r = await withApiTimeout(window.bili.get(
+          `https://music.163.com/api/song/detail/?id=${id}&ids=[${id}]`), 8000);
         if (r.status === 200) {
           const s = (JSON.parse(r.body).songs || [])[0];
-          return s && s.album && s.album.picUrl ? s.album.picUrl.replace(/^http:/, 'https:') : null;
+          return absImg(s && s.album && s.album.picUrl);
         }
       } catch (e) { /* 封面失败不阻塞匹配 */ }
     }
@@ -1430,21 +1998,21 @@ const api = {
     const src = match.lrcSource || match.source; // 识别链可另带可拉词的源（Shazam → QQ/网易云）
     try {
       if (src === 'qq' && match.songmid) {
-        const r = await window.bili.get(
-          'https://c.y.qq.com/lyric/fcgi-bin/fcg_query_lyric_new.fcg?songmid=' + match.songmid
+        const r = await withApiTimeout(window.bili.get(
+          'https://c.y.qq.com/lyric/fcgi-bin/fcg_query_lyric_new.fcg?songmid=' + encodeURIComponent(match.songmid)
           + '&format=json&nobase64=0&g_tk=5381&loginUin=0&hostUin=0&inCharset=utf8&outCharset=utf-8&notice=0&platform=yqq.json&needNewCode=0',
-          { referer: 'https://y.qq.com/' });
+          { referer: 'https://y.qq.com/' }), 8000);
         if (r.status !== 200) return null;
         const d = JSON.parse(r.body);
         if (!d.lyric) return null; // 纯音乐 / 无歌词
         // QQ 歌词体是 base64(utf-8)，TextDecoder 还原
         const text = new TextDecoder('utf-8')
-          .decode(Uint8Array.from(atob(d.lyric), (ch) => ch.charCodeAt(0)));
+          .decode(Uint8Array.from(atob(String(d.lyric).replace(/\s+/g, '')), (ch) => ch.charCodeAt(0)));
         const lines = parseLrc(text);
         return lines.length >= 3 ? lines : null;
       }
       if (src === 'netease' && match.id) {
-        const r = await window.bili.get(`https://music.163.com/api/song/lyric?id=${match.id}&lv=1`);
+        const r = await withApiTimeout(window.bili.get(`https://music.163.com/api/song/lyric?id=${encodeURIComponent(match.id)}&lv=1`), 8000);
         if (r.status !== 200) return null;
         const d = JSON.parse(r.body);
         if (d.nolyric || d.pureMusic || !d.lrc || !d.lrc.lyric) return null;
@@ -1476,22 +2044,24 @@ const api = {
       const queries = [q];
       if (artist && !q.includes(artist)) queries.push(`${q} ${artist}`);
       for (const source of ['qq', 'netease']) {
-        let songs = [];
+        const tried = new Set();
         for (const query of queries) {
-          songs = await api.searchSongCandidates(query, { source, limit: 8 });
-          if (songs.length) break;
+          const songs = await api.searchSongCandidates(query, { source, limit: 8 });
+          if (!songs.length) continue;
+          // 容忍 10s 取最接近者，否则仅接受搜索首项时长差不超过 15s。
+          let pick = songs[0];
+          if (durationSec > 0) {
+            const near = songs.filter((s) => s.duration > 0 && Math.abs(s.duration - durationSec) <= 10)
+              .sort((a, b) => Math.abs(a.duration - durationSec) - Math.abs(b.duration - durationSec));
+            if (near.length) pick = near[0];
+            else if (pick.duration > 0 && Math.abs(pick.duration - durationSec) > 15) continue;
+          }
+          const pickId = source === 'qq' ? pick.songmid : pick.id;
+          if (pickId && tried.has(pickId)) continue;
+          if (pickId) tried.add(pickId);
+          const lines = await api.lyricForMatch(pick);
+          if (lines?.length) return lines;
         }
-        if (!songs.length) continue;
-        // 容忍 10s 取最接近者，否则仅接受搜索首项时长差不超过 15s。
-        let pick = songs[0];
-        if (durationSec > 0) {
-          const near = songs.filter((s) => Math.abs(s.duration - durationSec) <= 10)
-            .sort((a, b) => Math.abs(a.duration - durationSec) - Math.abs(b.duration - durationSec));
-          if (near.length) pick = near[0];
-          else if (Math.abs(pick.duration - durationSec) > 15) continue;
-        }
-        const lines = await api.lyricForMatch(pick);
-        if (lines?.length) return lines;
       }
       return null;
     } catch (e) {
@@ -1510,16 +2080,18 @@ const api = {
   // 历史弹幕 XML：原视频直播模式叠加使用。
   async danmaku(cid) {
     if (!hasBridge || !cid) return [];
-    const r = await window.bili.get(`https://api.bilibili.com/x/v1/dm/list.so?oid=${cid}`);
+    const r = await withApiTimeout(window.bili.get(`https://api.bilibili.com/x/v1/dm/list.so?oid=${encodeURIComponent(cid)}`), 8000);
     if (r.status !== 200) return [];
     const xml = new DOMParser().parseFromString(r.body, 'text/xml');
     return [...xml.querySelectorAll('d')].slice(0, 1200).map((node) => {
       const p = (node.getAttribute('p') || '').split(',');
+      const rawColor = Number(p[3]);
+      const colorInt = Number.isFinite(rawColor) ? (rawColor & 0xffffff) : 0xffffff;
       return {
         time: +p[0] || 0,
         mode: +p[1] || 1,
         size: Math.min(24, Math.max(12, +p[2] || 18)),
-        color: '#' + Math.max(0, +p[3] || 16777215).toString(16).padStart(6, '0'),
+        color: '#' + colorInt.toString(16).padStart(6, '0'),
         text: (node.textContent || '').trim().slice(0, 80),
       };
     }).filter((item) => item.text && item.mode <= 3).sort((a, b) => a.time - b.time);
@@ -1530,12 +2102,12 @@ const api = {
     if (!hasBridge) {
       return MOCK_COMMENTS.map(([n, t, l, s]) => ({ uname: n, message: t, like: l, seed: s }));
     }
-    const data = await jget(`https://api.bilibili.com/x/v2/reply?type=1&oid=${aid}&sort=2&ps=5`);
+    const data = await jget(`https://api.bilibili.com/x/v2/reply?type=1&oid=${encodeURIComponent(aid)}&sort=2&ps=5`);
     return (data.replies || []).map((r) => ({
       uname: r.member && r.member.uname,
       message: r.content && r.content.message,
       like: r.like,
-      avatar: r.member && (r.member.avatar || r.member.face || ''),
+      avatar: absImg(r.member && (r.member.avatar || r.member.face)) || '',
     }));
   },
 
@@ -1551,7 +2123,7 @@ const api = {
     const list = Array.isArray(data) ? data : ((data && (data.list || data.rooms)) || []);
     return list.map((r) => ({
       title: r.title, uname: r.uname, online: r.online,
-      cover: r.cover || r.system_cover || null, area: r.area_v2_name,
+      cover: absImg(r.cover || r.system_cover), area: r.area_v2_name,
       roomid: r.roomid,
     }));
   },
@@ -1563,16 +2135,16 @@ const api = {
     return ((data && (data.rooms || data.list)) || [])
       .filter((r) => Number(r.live_status) === 1 && r.roomid)
       .map((r) => ({
-        roomid: r.roomid, title: r.title, uname: r.uname, face: r.face,
+        roomid: r.roomid, title: r.title, uname: r.uname, face: absImg(r.face),
         online: r.online || 0, area: r.area_v2_name || r.area_name,
-        cover: r.cover_from_user || r.keyframe || null,
+        cover: absImg(r.cover_from_user || r.keyframe),
       }));
   },
 
   // 直播间最近弹幕（HTTP 轮询用；真正的实时弹幕需要 WebSocket 长连）
   async liveDanmaku(roomid) {
     if (!hasBridge || !roomid) return [];
-    const data = await jget(`https://api.live.bilibili.com/xlive/web-room/v1/dM/gethistory?roomid=${roomid}&room_type=0`);
+    const data = await jget(`https://api.live.bilibili.com/xlive/web-room/v1/dM/gethistory?roomid=${encodeURIComponent(roomid)}&room_type=0`);
     return ((data && data.room) || []).map((item) => ({
       text: item.text, nickname: item.nickname, uid: item.uid, timeline: item.timeline,
     }));
@@ -1581,21 +2153,22 @@ const api = {
   // 直播间 HLS 地址。旧的 room/v1/playUrl 已于 2026 年下线，
   // 改用直播网页当前的 getRoomPlayInfo，优先 fMP4，再退到 TS。
   async livePlayUrl(roomid) {
+    if (!hasBridge || !roomid) throw new Error('当前环境不支持直播');
     const data = await jget(
-      `https://api.live.bilibili.com/xlive/web-room/v2/index/getRoomPlayInfo?room_id=${roomid}` +
+      `https://api.live.bilibili.com/xlive/web-room/v2/index/getRoomPlayInfo?room_id=${encodeURIComponent(roomid)}` +
       '&protocol=0,1&format=0,1,2&codec=0&qn=10000&platform=web&ptype=8'
     );
     if (!data || data.live_status !== 1) throw new Error('当前直播间未开播');
     const streams = data.playurl_info && data.playurl_info.playurl && data.playurl_info.playurl.stream;
     const hls = (streams || []).find((stream) => stream.protocol_name === 'http_hls');
-    const formats = hls && hls.format || [];
+    const formats = (hls && hls.format) || [];
     const format = formats.find((item) => item.format_name === 'fmp4') ||
       formats.find((item) => item.format_name === 'ts') || formats[0];
-    const codecs = format && format.codec || [];
+    const codecs = (format && format.codec) || [];
     const codec = codecs.find((item) => item.codec_name === 'avc') || codecs[0];
-    const endpoint = codec && codec.url_info && codec.url_info[0];
-    if (!codec || !endpoint || !endpoint.host) throw new Error('直播间暂无可用 HLS 流');
-    return endpoint.host + codec.base_url + endpoint.extra;
+    const endpoint = codec && Array.isArray(codec.url_info) && codec.url_info[0];
+    if (!codec || !endpoint || !endpoint.host || !codec.base_url) throw new Error('直播间暂无可用 HLS 流');
+    return absImg(endpoint.host + codec.base_url + (endpoint.extra || ''));
   },
 
   // 当前登录用户（Cookie 由 Electron session 自动携带）
@@ -1606,9 +2179,10 @@ const api = {
 
   // 我创建的收藏夹列表
   async favFolders(mid) {
-    const data = await jget(`https://api.bilibili.com/x/v3/fav/folder/created/list-all?up_mid=${mid}`);
+    if (!hasBridge || !mid) return [];
+    const data = await jget(`https://api.bilibili.com/x/v3/fav/folder/created/list-all?up_mid=${encodeURIComponent(mid)}`);
     return (data.list || []).map((f, i) => {
-      const cover = f.cover ? f.cover.replace(/^http:/, 'https:') : null;
+      const cover = absImg(f.cover);
       return { id: f.id, title: f.title, count: f.media_count, cover, pic: cover,
         intro: f.intro || '', seed: 44 + i * 3 };
     });
@@ -1617,8 +2191,8 @@ const api = {
   // 收藏夹详情（标题 / 简介 / 封面），编辑前回填用
   async favFolderInfo(mediaId) {
     if (!hasBridge || !mediaId) return null;
-    const data = await jget(`https://api.bilibili.com/x/v3/fav/folder/info?media_id=${mediaId}`);
-    return data ? { title: data.title || '', intro: data.intro || '', cover: data.cover || '' } : null;
+    const data = await jget(`https://api.bilibili.com/x/v3/fav/folder/info?media_id=${encodeURIComponent(mediaId)}`);
+    return data ? { title: data.title || '', intro: data.intro || '', cover: absImg(data.cover) || '' } : null;
   },
 
   // 重命名收藏夹 / 修改简介，同步到 B 站；csrf 由主进程自动补
@@ -1637,10 +2211,11 @@ const api = {
   // 我创建的收藏夹 + 当前稿件在各夹中的收藏状态（fav_state）；未登录返回 null
   async favFoldersWithState(aid) {
     if (!hasBridge || !aid) return null;
-    const auth = await api.nav();
-    if (!auth || !auth.isLogin) return null;
+    const auth = typeof window.bili.authStatus === 'function'
+      ? await window.bili.authStatus({ force: false }) : await api.nav();
+    if (!auth || !auth.isLogin || !auth.mid) return null;
     const data = await jget(
-      `https://api.bilibili.com/x/v3/fav/folder/created/list-all?up_mid=${auth.mid}&type=2&rid=${aid}`);
+      `https://api.bilibili.com/x/v3/fav/folder/created/list-all?up_mid=${encodeURIComponent(auth.mid)}&type=2&rid=${encodeURIComponent(aid)}`);
     return (data.list || []).map((f, i) => ({
       id: f.id, title: f.title, count: f.media_count,
       favored: Number(f.fav_state) === 1, seed: 44 + i * 3,
@@ -1665,12 +2240,13 @@ const api = {
 
   // 收藏夹内容
   async favItems(mediaId) {
-    const data = await jget(`https://api.bilibili.com/x/v3/fav/resource/list?media_id=${mediaId}&ps=40`);
+    if (!hasBridge || !mediaId) return [];
+    const data = await jget(`https://api.bilibili.com/x/v3/fav/resource/list?media_id=${encodeURIComponent(mediaId)}&ps=40`);
     return (data.medias || []).map((m) => ({
       bvid: m.bvid, aid: m.id, cid: 0,
       title: m.title, up: (m.upper && m.upper.name) || '',
       duration: m.duration || 0,
-      pic: m.cover ? m.cover.replace(/^http:/, 'https:') : null,
+      pic: absImg(m.cover),
     }));
   },
 
@@ -1685,3 +2261,4 @@ const api = {
 // 旧版渲染层是经典脚本共享词法作用域，这两行对它无副作用。
 window.api = api;
 window.coverSVG = coverSVG;
+window.optimizedCoverUrl = optimizedCoverUrl;

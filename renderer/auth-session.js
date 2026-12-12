@@ -13,7 +13,7 @@
     return { isLogin: true, mid: d.mid, uname: d.uname || '', face: d.face || '', vipType: d.vipType || 0 };
   }
   function create({ verify, now = Date.now, ttl = 60000, timeout = 10000 }) {
-    let state = null, revision = 0, pending = null, checkedAt = -Infinity;
+    let state = null, revision = 0, pending = null, checkedAt = -Infinity, activeTimer = null;
     const listeners = new Set();
     function apply(next) {
       const changed = JSON.stringify(next) !== JSON.stringify(state);
@@ -23,6 +23,7 @@
     }
     function reset(next) {
       revision++; pending = null; checkedAt = -Infinity;
+      if (activeTimer) { clearTimeout(activeTimer); activeTimer = null; }
       if (next) return apply(next);
     }
     function expire() {
@@ -38,6 +39,7 @@
       const deadline = new Promise((_, reject) => {
         timer = setTimeout(() => reject(new Error('登录状态验证超时，请检查网络')), timeout);
       });
+      activeTimer = timer;
       const request = Promise.race([Promise.resolve().then(verify), deadline]).then(next => {
         if (token !== revision) return state || { isLogin: false };
         checkedAt = now();
@@ -47,7 +49,11 @@
         if (token !== revision) return state || { isLogin: false };
         checkedAt = now();
         return apply({ ...(state || { isLogin: false }), unverified: true, error: String(error.message || error) });
-      }).finally(() => { clearTimeout(timer); if (pending === request) pending = null; });
+      }).finally(() => {
+        clearTimeout(timer);
+        if (activeTimer === timer) activeTimer = null;
+        if (pending === request) pending = null;
+      });
       pending = request;
       return request;
     }
@@ -58,7 +64,7 @@
       // App-token rejection and third-party failures do not revoke Web cookies.
       if (u.hostname !== 'api.bilibili.com' || u.pathname === '/x/web-interface/nav') return;
       // Successful feed pages need no second JSON allocation on the UI thread.
-      if (!response.body.includes('-101')) return;
+      if (!/"code"\s*:\s*"?-101\b/.test(response.body)) return;
       try { json = JSON.parse(response.body); } catch { return; }
       if (Number(json.code) === -101) expire();
     }

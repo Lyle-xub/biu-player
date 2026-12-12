@@ -374,3 +374,61 @@ test('a verified previous snapshot counts as a successful restore while the newe
   assert.equal(receiver.service.status().nextRun, now + 60000);
   assert.equal(JSON.parse(fs.readFileSync(path.join(receiver.directory, '123/state.json'))).lastSync, now);
 });
+
+test('pending verification passes when daily.shown expires during transcoding, and still rejects tampered decode', async t => {
+  const b = backend();
+  const DAY = 86400000;
+  const origNow = Date.now;
+  let clock = Date.UTC(2026, 11, 10, 12, 0, 0);
+  Date.now = () => clock;
+  t.after(() => { Date.now = origNow; });
+  const withExpiringDaily = {
+    ...lib([1]),
+    recommendation: {
+      version: 1, enabled: true, activeId: 'auto',
+      auto: { id: 'auto', name: '近期画像', tags: [{ name: '流行', weight: 80 }], updatedAt: clock - 1000, fingerprint: '', samples: 1, failures: 0, sources: { likes: 1, playlists: 0, listens: 0, feed: 0 } },
+      profiles: [],
+      daily: {
+        version: 1, duration: { min: 60, max: 600, at: 0 }, profileId: 'auto', profileAt: 0,
+        ignored: [], muted: [], blocked: [], events: [], days: [],
+        shown: [{ bvid: 'BV1old', at: clock - 7 * DAY + 30000 }], shownSongs: [], candidates: [],
+      },
+    },
+  };
+  b.ready = false;
+  const a = device(t, b, withExpiringDaily, true, () => {}, () => clock);
+  await a.service.setAccount('123'); await a.service.configure({ enabled: true });
+  await a.service.run();
+  assert.equal(a.service.status().pending, true);
+  // Advance clock by 2 minutes so BV1old crosses the 7-day rolling cutoff before transcode verification runs.
+  clock += 120000;
+  b.ready = true;
+  await a.service.run();
+  assert.equal(a.service.status().pending, false);
+  assert.equal(a.service.status().error, '');
+  assert.equal(a.service.status().lastSync, clock);
+  // A genuinely mismatched decoded snapshot must still be rejected.
+  b.ready = false;
+  a.library = { ...withExpiringDaily, likes: [...withExpiringDaily.likes, { bvid: 'BV2', title: 'S2', up: 'U2' }] };
+  await a.service.run();
+  assert.equal(a.service.status().pending, true);
+  b.ready = true;
+  const origRun = b.runtime.run;
+  b.runtime.run = async (req, ...rest) => {
+    const out = await origRun(req, ...rest);
+    if (req.operation === 'decode') fs.writeFileSync(req.output, JSON.stringify(lib([999])));
+    return out;
+  };
+  await assert.rejects(a.service.run(), /云端回读与待发布快照不同/);
+});
+
+test('cloud streams fall back to bilivideo backupUrl when Akamai baseUrl is rejected', async () => {
+  const api = createBiliVideoApi({ request: async (url) => {
+    if (url.includes('/view?')) return Response.json({ code: 0, data: { cid: 7 } });
+    return Response.json({ code: 0, data: { dash: { video: [
+      { id: 16, codecid: 7, baseUrl: 'https://upos-hz-mirrorakam.akamaized.net/v360.m4s', backupUrl: ['https://upos-sz-mirrorcosov.bilivideo.com/v360.m4s'], height: 360, width: 640, bandwidth: 200 },
+    ] } } });
+  } });
+  const streams = await api.streams('BVbackup');
+  assert.equal(streams['360p'].url, 'https://upos-sz-mirrorcosov.bilivideo.com/v360.m4s');
+});

@@ -81,8 +81,8 @@ function useLyricClock(position, playing, revision) {
   useLayoutEffect(() => {
     const sample = { pos: position, ts: performance.now(), playing: running, revision };
     const reset = shouldResetLyricClock(previous.current, sample);
-    previous.current = sample;
     if (!running) {
+      previous.current = sample;
       animation.current?.stop();
       time.stopAnimation();
       time.setValue(position);
@@ -92,6 +92,7 @@ function useLyricClock(position, playing, revision) {
     // Keep one long native clock running between player samples. Recreating a
     // 600ms timing every 250ms made the sweep hesitate even when samples agreed.
     if (!clockRunning.current || reset) {
+      previous.current = sample;
       animation.current?.stop();
       time.stopAnimation();
       time.setValue(position);
@@ -209,13 +210,14 @@ const RailLine = React.memo(function RailLine({
 function SimpleLine({ line, state, time, textStyle, blur, lineFilter }) {
   const [rows, setRows] = useState([]);
   const fills = useMemo(() => {
-    const total = rows.reduce((sum, row) => sum + row.width, 0);
+    if (!rows.length) return [];
+    const total = Math.max(1, rows.reduce((sum, row) => sum + row.width, 0));
     let before = 0;
     const duration = Math.max(0.001, line.to - line.from);
     return rows.map((row) => {
       const from = line.from + duration * before / total;
       before += row.width;
-      const to = line.from + duration * before / total;
+      const to = Math.max(from + 0.001, line.from + duration * before / total);
       return { ...row, fill: time.interpolate({ inputRange: [from, to], outputRange: [-row.width, 0], extrapolate: 'clamp' }) };
     });
   }, [rows, time, line.from, line.to]);
@@ -332,8 +334,9 @@ function ActiveLyricsRail({ lines, activeIndex, onSeek, height, width, position,
   const [layout, setLayout] = useState({ lines, width, lyricFont, fontScale, simple, revision: 0, heights: {}, anchor: requestedAnchor });
   // Reset before committing rows, not in a passive effect that can erase onLayout
   // results. Remount the rows so even unchanged heights are reported for this layout.
-  if (layout.lines !== lines || layout.width !== width || layout.lyricFont !== lyricFont
-    || layout.fontScale !== fontScale || layout.simple !== simple) {
+  const needsLayoutReset = layout.lines !== lines || layout.width !== width || layout.lyricFont !== lyricFont
+    || layout.fontScale !== fontScale || layout.simple !== simple;
+  if (needsLayoutReset) {
     setLayout({ lines, width, lyricFont, fontScale, simple, revision: layout.revision + 1, heights: {}, anchor: requestedAnchor });
   }
   const { heights } = layout; // index -> 未缩放布局高（含 padding）
@@ -355,7 +358,7 @@ function ActiveLyricsRail({ lines, activeIndex, onSeek, height, width, position,
   // Measure the destination offscreen before moving there. A seek must not hide
   // the entire rail while newly visible rows report their wrapped heights.
   const anchor = layout.anchor;
-  if (anchor !== requestedAnchor && linesWithTokens.every((_, i) => Math.abs(i - requestedAnchor) > WINDOW || heights[i] > 0)) {
+  if (!needsLayoutReset && anchor !== requestedAnchor && linesWithTokens.every((_, i) => Math.abs(i - requestedAnchor) > WINDOW || heights[i] > 0)) {
     setLayout((previous) => ({ ...previous, anchor: requestedAnchor }));
   }
   const layoutReady = linesWithTokens.every((_, i) => Math.abs(i - anchor) > WINDOW || heights[i] > 0);

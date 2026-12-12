@@ -239,6 +239,7 @@ export function GlassTabBar({ state, navigation, blurTargets }) {
 function Tabs() {
   const { discoveryEnabled } = usePlayer(['discoveryEnabled']);
   const blurTargets = useRef(Object.fromEntries(Object.keys(TAB_LABELS).map((name) => [name, React.createRef()]))).current;
+  const renderTabBar = useCallback((props) => <GlassTabBar {...props} blurTargets={blurTargets} />, [blurTargets]);
   const scene = useCallback(({ route, children }) => (
     <View style={styles.tabContent}>
       {/* BlurTarget reparents native children on Android. It must never own
@@ -252,7 +253,7 @@ function Tabs() {
   return (
     <View style={styles.tabsWrap}>
         <Tab.Navigator
-          tabBar={(props) => <GlassTabBar {...props} blurTargets={blurTargets} />}
+          tabBar={renderTabBar}
           screenLayout={scene}
           screenOptions={{
             headerShown: false,
@@ -340,8 +341,48 @@ function StackChrome({ children, state, closedTransition }) {
   );
 }
 
-export default function App() {
+function RootNavigator() {
   const [closedTransition, setClosedTransition] = useState(0);
+  const stackLayout = useCallback(
+    (props) => <StackChrome {...props} closedTransition={closedTransition} />,
+    [closedTransition],
+  );
+  const screenListeners = useRef({
+    transitionEnd: ({ data }) => {
+      if (data?.closing) setClosedTransition((value) => value + 1);
+    },
+  }).current;
+  return (
+    <Stack.Navigator
+      layout={stackLayout}
+      screenLayout={screenLayout}
+      screenListeners={screenListeners}
+      screenOptions={{
+        headerShown: false,
+        ...pageScreenOptions,
+      }}
+    >
+      <Stack.Screen name="Tabs" component={Tabs} options={{
+        presentation: 'card', animation: 'none', contentStyle: { backgroundColor: colors.bg },
+      }} />
+      {/* 媒体页由原生导航处理升降转场，不拦截返回。 */}
+      <Stack.Screen name="Player" component={PlayerScreen} options={mediaScreenOptions} />
+      <Stack.Screen name="Up" component={UpScreen} />
+      <Stack.Screen name="Video" component={VideoScreen} options={mediaScreenOptions} />
+      <Stack.Screen name="Daily" component={DailyScreen} />
+      <Stack.Screen name="Likes" component={LikesScreen} />
+      <Stack.Screen name="MusicLibrary" component={MusicLibraryScreen} />
+      <Stack.Screen name="History" component={HistoryScreen} />
+      <Stack.Screen name="LocalPlaylist" component={LocalPlaylistScreen} />
+      <Stack.Screen name="PlaylistDetail" component={PlaylistDetailScreen} />
+      <Stack.Screen name="Settings" component={SettingsScreen} />
+      <Stack.Screen name="SearchInput" component={SearchScreen} options={{ animation: 'fade', animationDuration: 180 }} />
+      <Stack.Screen name="ShareCard" component={ShareCardScreen} />
+    </Stack.Navigator>
+  );
+}
+
+export default function App() {
   useEffect(() => {
     let stop = AppState.currentState === 'background' ? () => {} : monitorEventLoop();
     const listener = AppState.addEventListener('change', state => {
@@ -358,34 +399,7 @@ export default function App() {
         <LanSyncProvider>
         <NavigationContainer theme={navTheme} linking={linking}>
           <StatusBar style="light" />
-          <Stack.Navigator
-            layout={(props) => <StackChrome {...props} closedTransition={closedTransition} />}
-            screenLayout={screenLayout}
-            screenListeners={{ transitionEnd: ({ data }) => {
-              if (data?.closing) setClosedTransition((value) => value + 1);
-            } }}
-            screenOptions={{
-              headerShown: false,
-              ...pageScreenOptions,
-            }}
-          >
-            <Stack.Screen name="Tabs" component={Tabs} options={{
-              presentation: 'card', animation: 'none', contentStyle: { backgroundColor: colors.bg },
-            }} />
-            {/* 媒体页由原生导航处理升降转场，不拦截返回。 */}
-            <Stack.Screen name="Player" component={PlayerScreen} options={mediaScreenOptions} />
-            <Stack.Screen name="Up" component={UpScreen} />
-            <Stack.Screen name="Video" component={VideoScreen} options={mediaScreenOptions} />
-            <Stack.Screen name="Daily" component={DailyScreen} />
-            <Stack.Screen name="Likes" component={LikesScreen} />
-            <Stack.Screen name="MusicLibrary" component={MusicLibraryScreen} />
-            <Stack.Screen name="History" component={HistoryScreen} />
-            <Stack.Screen name="LocalPlaylist" component={LocalPlaylistScreen} />
-            <Stack.Screen name="PlaylistDetail" component={PlaylistDetailScreen} />
-            <Stack.Screen name="Settings" component={SettingsScreen} />
-            <Stack.Screen name="SearchInput" component={SearchScreen} options={{ animation: 'fade', animationDuration: 180 }} />
-            <Stack.Screen name="ShareCard" component={ShareCardScreen} />
-          </Stack.Navigator>
+          <RootNavigator />
         </NavigationContainer>
         </LanSyncProvider>
         </CloudSyncProvider>

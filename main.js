@@ -16,7 +16,29 @@ const { createBiliVideoApi } = require('./cloud-video-bili');
 const UA = 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36';
 const REFERER = 'https://www.bilibili.com/';
 // 需要统一补 Referer/UA 的 B 站 CDN 域名
-const CDN_HOSTS = ['bilivideo.com', 'bilivideo.cn', 'hdslb.com', 'acgvideo.com'];
+const CDN_HOSTS = ['bilivideo.com', 'bilivideo.cn', 'hdslb.com', 'acgvideo.com', 'akamaized.net'];
+const CDN_URL_PATTERNS = CDN_HOSTS.flatMap((d) => [`*://${d}/*`, `*://*.${d}/*`]);
+const BILI_COOKIE_HOST = /(^|\.)(bilibili\.com|bilivideo\.(com|cn)|hdslb\.com|acgvideo\.com)$/i;
+const BILI_AUTH_HOST = /(^|\.)bilibili\.com$/i;
+const DOWNLOAD_HOST = /(^|\.)(bilivideo\.(com|cn)|acgvideo\.com|akamaized\.net)$/i;
+
+function parseHttpsUrl(raw) {
+  const parsed = new URL(String(raw || ''));
+  if (parsed.protocol !== 'https:') throw new Error('仅允许 HTTPS 请求');
+  return parsed;
+}
+
+function pcmToFloat32(pcm) {
+  if (!pcm) return new Float32Array(0);
+  if (ArrayBuffer.isView(pcm)) {
+    const len = Math.floor(pcm.byteLength / 4);
+    if (pcm.byteOffset % 4 === 0) return new Float32Array(pcm.buffer, pcm.byteOffset, len);
+    const copy = new Uint8Array(len * 4);
+    copy.set(new Uint8Array(pcm.buffer, pcm.byteOffset, len * 4));
+    return new Float32Array(copy.buffer);
+  }
+  return new Float32Array(pcm, 0, Math.floor(pcm.byteLength / 4));
+}
 
 // 媒体通过应用内安全代理流式读取，浏览器侧无需直接跨域访问带签名的 CDN URL。
 protocol.registerSchemesAsPrivileged([{
@@ -28,7 +50,8 @@ let mainWin = null;
 let cloudTray = null, keepCloudRunning = false, quitting = false;
 let lyricWin = null; // 桌面歌词悬浮窗
 let loginWin = null; // B 站官方验证码登录窗
-let buvid3 = ''; // 匿名访客标识：搜索 / playurl 接口风控需要
+let buvid3 = ''; // 匿名访客标识：搜索 / playurl / view 接口风控需要
+let buvid4 = '';
 // One local writer per userData directory, including repeated launches from Finder/CLI.
 const primaryInstance = app.requestSingleInstanceLock();
 if (!primaryInstance) app.quit();
@@ -68,52 +91,92 @@ const MIXIN_TAB = [46, 47, 18, 2, 53, 8, 23, 32, 15, 50, 10, 31, 58, 3, 45, 35,
   57, 62, 11, 36, 20, 34, 44, 52];
 let wbiKeys = null;
 let wbiKeysAt = 0;
+let wbiKeysPending = null;
 
 async function getWbiKeys() {
   if (wbiKeys && Date.now() - wbiKeysAt < 12 * 3600 * 1000) return wbiKeys;
-  const res = await fetchWithFallback('https://api.bilibili.com/x/web-interface/nav', {
-    headers: { 'User-Agent': UA, Referer: REFERER },
-  });
-  const data = JSON.parse(await res.text());
-  const wbi = data.data && data.data.wbi_img;
-  if (!wbi) throw new Error('无法获取 WBI 密钥');
-  const keyOf = (u) => u.split('/').pop().split('.')[0];
-  wbiKeys = { img: keyOf(wbi.img_url), sub: keyOf(wbi.sub_url) };
-  wbiKeysAt = Date.now();
-  return wbiKeys;
+  if (wbiKeysPending) return wbiKeysPending;
+  wbiKeysPending = (async () => {
+    const res = await fetchWithFallback('https://api.bilibili.com/x/web-interface/nav', {
+      headers: { 'User-Agent': UA, Referer: REFERER },
+    });
+    const data = JSON.parse(await res.text());
+    const wbi = data.data && data.data.wbi_img;
+    if (!wbi) throw new Error('无法获取 WBI 密钥');
+    const keyOf = (u) => u.split('/').pop().split('.')[0];
+    const img = keyOf(wbi.img_url);
+    const sub = keyOf(wbi.sub_url);
+    const raw = img + sub;
+    const mixin = MIXIN_TAB.map((i) => raw[i]).join('').slice(0, 32);
+    wbiKeys = { img, sub, mixin };
+    wbiKeysAt = Date.now();
+    return wbiKeys;
+  })().finally(() => { wbiKeysPending = null; });
+  return wbiKeysPending;
 }
 
 // 对 URL 查询串做 WBI 签名，返回带 wts + w_rid 的新查询串
 async function signWbi(query) {
   const keys = await getWbiKeys();
-  const raw = keys.img + keys.sub;
-  const mixin = MIXIN_TAB.map((i) => raw[i]).join('').slice(0, 32);
   const params = new URLSearchParams(query);
   params.set('wts', Math.floor(Date.now() / 1000));
   const entries = [...params.entries()]
     .map(([k, v]) => [k, String(v).replace(/[!'()*]/g, '')])
-    .sort((a, b) => (a[0] < b[0] ? -1 : 1));
+    .sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0));
   const q = entries.map(([key, value]) => encodeURIComponent(key) + '=' + encodeURIComponent(value)).join('&');
-  const wrid = crypto.createHash('md5').update(q + mixin).digest('hex');
+  const wrid = crypto.createHash('md5').update(q + keys.mixin).digest('hex');
   return q + '&w_rid=' + wrid;
 }
 
-// 通过 spi 接口获取并缓存 buvid3
+// 通过 spi 接口获取并持久化 buvid3/buvid4 到 Electron cookie jar：
+// net.fetch 在 credentials:'include' 且 jar 非空时会用 jar 覆盖手动 Cookie 头，
+// 不落进 jar 会导致 LIVE_BUVID / SESSDATA 存在时 buvid3 丢失并触发 /view 全量 412。
 let buvidPending = null;
+let buvidFailedAt = 0;
+async function persistBuvid(b3, b4) {
+  if (!b3) return;
+  const exp = Math.floor(Date.now() / 1000) + 365 * 86400;
+  const persist = [
+    session.defaultSession.cookies.set({
+      url: 'https://www.bilibili.com/', name: 'buvid3', value: b3,
+      domain: '.bilibili.com', path: '/', expirationDate: exp,
+    }).catch(() => {}),
+  ];
+  if (b4) {
+    persist.push(session.defaultSession.cookies.set({
+      url: 'https://www.bilibili.com/', name: 'buvid4', value: b4,
+      domain: '.bilibili.com', path: '/', expirationDate: exp,
+    }).catch(() => {}));
+  }
+  await Promise.all(persist);
+  biliCookieMapCache = null;
+}
+
 async function ensureBuvid() {
-  if (buvid3) return buvid3;
+  if (buvid3) {
+    await persistBuvid(buvid3, buvid4);
+    return buvid3;
+  }
+  if (Date.now() - buvidFailedAt < 60_000) return '';
   if (buvidPending) return buvidPending;
   buvidPending = (async () => {
-  try {
-    const res = await fetchWithFallback('https://api.bilibili.com/x/frontend/finger/spi', {
-      headers: { 'User-Agent': UA, Referer: REFERER },
-    });
-    const data = JSON.parse(await res.text());
-    buvid3 = (data.data && data.data.b_3) || '';
-  } catch (e) {
-    console.error('获取 buvid3 失败:', e);
-  }
-  return buvid3;
+    try {
+      const res = await fetchWithFallback('https://api.bilibili.com/x/frontend/finger/spi', {
+        headers: { 'User-Agent': UA, Referer: REFERER },
+      });
+      const data = JSON.parse(await res.text());
+      buvid3 = (data.data && data.data.b_3) || '';
+      buvid4 = (data.data && data.data.b_4) || '';
+      if (!buvid3) {
+        buvidFailedAt = Date.now();
+      } else {
+        await persistBuvid(buvid3, buvid4);
+      }
+    } catch (e) {
+      buvidFailedAt = Date.now();
+      console.error('获取 buvid3 失败:', e);
+    }
+    return buvid3;
   })().finally(() => { buvidPending = null; });
   return buvidPending;
 }
@@ -128,7 +191,7 @@ function getShazamio() {
 // pcmF32: ArrayBuffer（Float32 单声道 @16000Hz）→ Shazam 匹配结果或 null
 async function shazamRecognize(pcmF32) {
   const sz = getShazamio();
-  const f32 = new Float32Array(pcmF32);
+  const f32 = pcmToFloat32(pcmF32);
   const sig = sz.DecodedSignature.new(f32, 16000, 1);
   try {
     const url = 'https://amp.shazam.com/discovery/v5/en-US/GB/iphone/-/tag/'
@@ -174,17 +237,31 @@ async function shazamRecognize(pcmF32) {
 }
 
 /* ---------- 登录态 / Cookie ---------- */
+let biliCookieMapCache = null;
+async function getBiliCookiesMap() {
+  if (!biliCookieMapCache) {
+    const saved = await session.defaultSession.cookies.get({ url: 'https://www.bilibili.com/' });
+    const map = new Map();
+    for (let i = 0; i < saved.length; i++) map.set(saved[i].name, saved[i].value);
+    biliCookieMapCache = map;
+  }
+  return biliCookieMapCache;
+}
 async function cookieHeader(extraCookie = '') {
-  const values = new Map();
-  const saved = await session.defaultSession.cookies.get({ url: 'https://www.bilibili.com/' });
-  saved.forEach((cookie) => values.set(cookie.name, cookie.value));
+  const cached = await getBiliCookiesMap();
+  const values = new Map(cached);
   const bv = values.get('buvid3') || await ensureBuvid();
   if (bv && !values.has('buvid3')) values.set('buvid3', bv);
-  String(extraCookie || '').split(';').forEach((part) => {
-    const pos = part.indexOf('=');
-    if (pos > 0) values.set(part.slice(0, pos).trim(), part.slice(pos + 1).trim());
-  });
-  return [...values].map(([key, value]) => `${key}=${value}`).join('; ');
+  if (buvid4 && !values.has('buvid4')) values.set('buvid4', buvid4);
+  if (extraCookie) {
+    String(extraCookie).split(';').forEach((part) => {
+      const pos = part.indexOf('=');
+      if (pos > 0) values.set(part.slice(0, pos).trim(), part.slice(pos + 1).trim());
+    });
+  }
+  let out = '';
+  for (const [key, value] of values) out += (out ? '; ' : '') + `${key}=${value}`;
+  return out;
 }
 
 // 带直连兜底的请求：Electron net.fetch 走 Chromium 网络栈，会应用系统代理，
@@ -194,28 +271,57 @@ const fetchWithFallback = require('./renderer/network-request').create({
   primary: (url, opts) => net.fetch(url, opts),
   direct: (url, opts) => fetch(url, opts),
 });
+// 媒体 CDN 主链路超时 3.5s 后快速切直连（5.5s），总预算 ≤ 9s 与渲染层首帧等待对齐。
+const mediaFetchWithFallback = require('./renderer/network-request').create({
+  primary: (url, opts) => net.fetch(url, opts),
+  direct: (url, opts) => fetch(url, opts),
+  primaryTimeout: 3500,
+  directTimeout: 5500,
+});
 
 async function biliFetch(url, opts = {}) {
-  let finalUrl = url;
+  const parsed = parseHttpsUrl(url);
+  let finalUrl = parsed.href;
   if (opts.wbi) {
-    const qi = url.indexOf('?');
-    const base = qi >= 0 ? url.slice(0, qi) : url;
-    const query = qi >= 0 ? url.slice(qi + 1) : '';
-    finalUrl = base + '?' + (await signWbi(query));
+    finalUrl = parsed.origin + parsed.pathname + '?' + (await signWbi(parsed.search.slice(1)));
   }
-  const cookie = await cookieHeader(opts.cookie);
-  return (opts.noFallback ? net.fetch : fetchWithFallback)(finalUrl, {
-    ...(opts.signal ? { signal: opts.signal } : {}),
-    method: opts.method || 'GET',
-    credentials: 'include',
-    headers: {
-      'User-Agent': UA,
-      Referer: opts.referer || REFERER,
-      ...(cookie ? { Cookie: cookie } : {}),
-      ...(opts.headers || {}),
-    },
-    ...(opts.body ? { body: opts.body } : {}),
-  });
+  const isBiliHost = BILI_COOKIE_HOST.test(parsed.hostname);
+  const cookie = isBiliHost ? await cookieHeader(opts.cookie) : String(opts.cookie || '');
+  let timer = null;
+  let signal = opts.signal;
+  if (!signal) {
+    const controller = new AbortController();
+    timer = setTimeout(() => controller.abort(new Error('请求超时')), opts.timeoutMs || 15000);
+    timer.unref?.();
+    signal = controller.signal;
+  }
+  try {
+    const res = await (opts.noFallback ? net.fetch : fetchWithFallback)(finalUrl, {
+      signal,
+      method: opts.method || 'GET',
+      credentials: isBiliHost && !opts.cookie ? 'include' : 'omit',
+      referrerPolicy: 'unsafe-url',
+      headers: {
+        'User-Agent': UA,
+        Referer: opts.referer || REFERER,
+        ...(cookie ? { Cookie: cookie } : {}),
+        ...(opts.headers || {}),
+      },
+      ...(opts.body ? { body: opts.body } : {}),
+    });
+    if (timer) {
+      const origText = res.text.bind(res);
+      const origBuf = res.arrayBuffer.bind(res);
+      const origJson = res.json.bind(res);
+      res.text = () => origText().finally(() => clearTimeout(timer));
+      res.arrayBuffer = () => origBuf().finally(() => clearTimeout(timer));
+      res.json = () => origJson().finally(() => clearTimeout(timer));
+    }
+    return res;
+  } catch (err) {
+    clearTimeout(timer);
+    throw err;
+  }
 }
 
 const authSession = createAuthSession({ verify: async () => {
@@ -242,49 +348,58 @@ function openOfficialLogin() {
     loginWin.focus();
     return;
   }
+  const parentWin = mainWin && !mainWin.isDestroyed() ? mainWin : undefined;
   loginWin = new BrowserWindow({
     width: 1040,
     height: 760,
     minWidth: 900,
     minHeight: 680,
-    parent: mainWin || undefined,
-    modal: !!mainWin,
+    parent: parentWin,
+    modal: !!parentWin,
     show: false,
     title: 'Bilibili 验证码登录',
     backgroundColor: '#ffffff',
     webPreferences: { sandbox: true, contextIsolation: true, nodeIntegration: false },
   });
+  const win = loginWin;
   let checking = false;
+  let recheck = false;
   const check = async () => {
-    if (checking || !loginWin) return;
+    if (!loginWin || loginWin !== win || win.isDestroyed()) return;
+    if (checking) { recheck = true; return; }
     checking = true;
-    const auth = await getAuthStatus();
-    checking = false;
-    if (auth.isLogin && loginWin) {
-      notifyAuthChanged(auth);
-      loginWin.close();
+    try {
+      const auth = await getAuthStatus();
+      if (auth.isLogin && loginWin === win && !win.isDestroyed()) win.close();
+    } finally {
+      checking = false;
+      if (recheck && loginWin === win && !win.isDestroyed()) {
+        recheck = false;
+        void check();
+      }
     }
   };
   const cookieChanged = (_event, cookie, _cause, removed) => {
-    if (!removed && /(^|\.)bilibili\.com$/.test(cookie.domain || '')) {
+    if (!removed && BILI_AUTH_HOST.test(cookie.domain || '')
+      && (cookie.name === 'SESSDATA' || cookie.name === 'DedeUserID')) {
       if (cookie.name === 'SESSDATA') authSession.reset();
-      check();
+      void check();
     }
   };
   const loginCheckTimer = setInterval(check, 2000);
   session.defaultSession.cookies.on('changed', cookieChanged);
-  loginWin.webContents.on('page-title-updated', (event) => {
+  win.webContents.on('page-title-updated', (event) => {
     event.preventDefault();
-    if (loginWin) loginWin.setTitle('Bilibili 验证码登录');
+    if (!win.isDestroyed()) win.setTitle('Bilibili 验证码登录');
   });
-  loginWin.webContents.on('did-finish-load', check);
-  loginWin.on('closed', () => {
+  win.webContents.on('did-finish-load', check);
+  win.on('closed', () => {
     clearInterval(loginCheckTimer);
     session.defaultSession.cookies.removeListener('changed', cookieChanged);
-    loginWin = null;
+    if (loginWin === win) loginWin = null;
   });
-  loginWin.once('ready-to-show', () => loginWin && loginWin.show());
-  loginWin.loadURL('https://passport.bilibili.com/login');
+  win.once('ready-to-show', () => { if (!win.isDestroyed()) win.show(); });
+  win.loadURL('https://passport.bilibili.com/login');
 }
 
 function createWindow() {
@@ -294,6 +409,7 @@ function createWindow() {
     height: 720,
     minWidth: 1120,
     minHeight: 720,
+    show: false,
     frame: false, // 使用应用内右上角窗口控制，彻底隐藏系统红绿灯
     roundedCorners: true,
     icon: path.join(__dirname, 'renderer/assets/icon.png'),
@@ -302,25 +418,39 @@ function createWindow() {
       preload: path.join(__dirname, 'preload.js'),
     },
   });
+  let revealed = false;
+  const revealWindow = () => {
+    if (revealed || !mainWin || mainWin.isDestroyed()) return;
+    revealed = true;
+    mainWin.show();
+  };
+  const revealFallback = setTimeout(revealWindow, 1500);
+  mainWin.once('ready-to-show', () => { clearTimeout(revealFallback); revealWindow(); });
   // 发布包默认使用当前 React 界面；源码未构建时回退旧界面，BIU_WEB_UI=0 可显式选择旧版。
   const useWebUi = process.env.BIU_WEB_UI !== '0'
     && fs.existsSync(path.join(__dirname, 'web-dist/index.html'));
   mainWin.loadFile(path.join(__dirname, useWebUi ? 'web-dist/index.html' : 'renderer/index.html'));
   mainWin.on('closed', () => {
-    mainWin=null;
-    lyricWin?.close();loginWin?.close();
+    clearTimeout(revealFallback);
+    mainWin = null;
+    if (lyricWin && !lyricWin.isDestroyed()) lyricWin.close();
+    if (loginWin && !loginWin.isDestroyed()) loginWin.close();
   });
 }
 
 app.whenReady().then(() => {
   if (!primaryInstance) return;
+  session.defaultSession.cookies.on('changed', (_event, cookie) => {
+    if (BILI_AUTH_HOST.test(cookie?.domain || '')) biliCookieMapCache = null;
+  });
   // 渲染层右上角三个圆形按钮 → 窗口控制
-  ipcMain.on('win:min', () => mainWin.minimize());
+  ipcMain.on('win:min', () => { if (mainWin && !mainWin.isDestroyed()) mainWin.minimize(); });
   ipcMain.on('win:max', () => {
+    if (!mainWin || mainWin.isDestroyed()) return;
     if (mainWin.isMaximized()) mainWin.unmaximize();
     else mainWin.maximize();
   });
-  ipcMain.on('win:close', () => mainWin.close());
+  ipcMain.on('win:close', () => { if (mainWin && !mainWin.isDestroyed()) mainWin.close(); });
   // 开发态 Dock 图标（打包后由 app bundle 提供）
   if (process.platform === 'darwin' && !app.isPackaged) {
     // Dock 按整张画布缩放；为满幅图标补上约 10% 的透明边距，与系统图标视觉大小一致。
@@ -343,7 +473,8 @@ app.whenReady().then(() => {
   protocol.handle('biu-media', async (request) => {
     const parsed = new URL(request.url);
     const target = parsed.searchParams.get('url') || '';
-    if (!/^https:\/\//i.test(target)) return new Response('Invalid media URL', { status: 400 });
+    let targetUrl;
+    try { targetUrl = parseHttpsUrl(target); } catch { return new Response('Invalid media URL', { status: 400 }); }
     if (request.method === 'OPTIONS') {
       return new Response(null, { status: 204, headers: {
         'Access-Control-Allow-Origin': '*',
@@ -352,14 +483,19 @@ app.whenReady().then(() => {
       } });
     }
     let connectTimer;
+    const controller = new AbortController();
+    const onRequestAbort = () => controller.abort();
+    request.signal?.addEventListener('abort', onRequestAbort, { once: true });
     try {
-      const cookie = await cookieHeader();
+      const isBiliHost = BILI_COOKIE_HOST.test(targetUrl.hostname);
+      const cookie = isBiliHost ? await cookieHeader() : '';
       const range = request.headers.get('range');
-      const controller = new AbortController();
-      connectTimer = setTimeout(() => controller.abort(), 8000);
-      const remote = await fetchWithFallback(target, {
-        method: request.method === 'HEAD' ? 'HEAD' : 'GET',
-        credentials: 'include',
+      connectTimer = setTimeout(() => controller.abort(), 12000);
+      const isHead = request.method === 'HEAD';
+      const remote = await mediaFetchWithFallback(targetUrl.href, {
+        method: isHead ? 'HEAD' : 'GET',
+        credentials: isBiliHost ? 'include' : 'omit',
+        referrerPolicy: 'unsafe-url',
         signal: controller.signal,
         headers: {
           'User-Agent': UA,
@@ -368,35 +504,51 @@ app.whenReady().then(() => {
           ...(range ? { Range: range } : {}),
         },
       });
+      clearTimeout(connectTimer);
+      connectTimer = null;
       const headers = new Headers(remote.headers);
+      headers.delete('content-encoding');
+      headers.delete('set-cookie');
       headers.set('Access-Control-Allow-Origin', '*');
       headers.set('Access-Control-Expose-Headers', 'Accept-Ranges, Content-Length, Content-Range');
-      // 渲染层放弃加载（切歌/重置媒体元素）时必须取消上游下载，
-      // 否则被遗弃的大视频流会一直占着 CDN 连接配额，后续请求全部挂起超时。
+      const noBody = isHead || remote.status === 204 || remote.status === 205 || remote.status === 304 || remote.status >= 400;
+      if (noBody || !remote.body) {
+        if (remote.body) remote.body.cancel().catch(() => {});
+        request.signal?.removeEventListener('abort', onRequestAbort);
+        return new Response(null, { status: remote.status, statusText: remote.statusText, headers });
+      }
+      // 渲染层按需拉取（pull 背压），避免大文件预读撑爆内存；
+      // 取消/切歌时立刻中断上游下载，防止遗弃连接占满 CDN 配额。
       let bodyReader = null;
-      const body = remote.body ? new ReadableStream({
-        async start(out) {
-          bodyReader = remote.body.getReader();
+      const cleanup = () => {
+        request.signal?.removeEventListener('abort', onRequestAbort);
+        controller.abort();
+        try {
+          if (bodyReader) bodyReader.cancel().catch(() => {});
+          else remote.body.cancel().catch(() => {});
+        } catch {}
+      };
+      const body = new ReadableStream({
+        async pull(out) {
           try {
-            for (;;) {
-              const { done, value } = await bodyReader.read();
-              if (done) { out.close(); break; }
-              out.enqueue(value);
+            if (!bodyReader) bodyReader = remote.body.getReader();
+            const { done, value } = await bodyReader.read();
+            if (done) {
+              request.signal?.removeEventListener('abort', onRequestAbort);
+              out.close();
+              return;
             }
-          } catch (streamError) { try { out.error(streamError); } catch (e) {} }
+            out.enqueue(value);
+          } catch (streamError) {
+            cleanup();
+            try { out.error(streamError); } catch {}
+          }
         },
-        cancel() {
-          controller.abort();
-          // body 被上面的 getReader() 锁定，直接 body.cancel() 会得到一个
-          // 拒绝的 Promise（未处理即闪退）；取消 reader 才是合法路径
-          try {
-            if (bodyReader) bodyReader.cancel().catch(() => {});
-            else remote.body.cancel().catch(() => {});
-          } catch (e) {}
-        },
-      }) : null;
+        cancel: cleanup,
+      });
       return new Response(body, { status: remote.status, statusText: remote.statusText, headers });
     } catch (error) {
+      request.signal?.removeEventListener('abort', onRequestAbort);
       console.error('媒体代理失败:', error);
       return new Response('Media proxy failed', { status: 502 });
     } finally {
@@ -405,25 +557,23 @@ app.whenReady().then(() => {
   });
 
   // 关键：给发往 B 站 CDN 的请求统一加 Referer / UA，否则音/图 403
-  session.defaultSession.webRequest.onBeforeSendHeaders((details, callback) => {
-    const host = new URL(details.url).hostname;
-    const hit = CDN_HOSTS.some((d) => host === d || host.endsWith('.' + d));
-    if (hit) {
-      details.requestHeaders['Referer'] = REFERER;
-      details.requestHeaders['User-Agent'] = UA;
+  session.defaultSession.webRequest.onBeforeSendHeaders({ urls: CDN_URL_PATTERNS }, (details, callback) => {
+    const headers = details.requestHeaders || {};
+    for (const key of Object.keys(headers)) {
+      const lower = key.toLowerCase();
+      if (lower === 'referer' || lower === 'user-agent') delete headers[key];
     }
-    callback({ requestHeaders: details.requestHeaders });
+    headers['Referer'] = REFERER;
+    headers['User-Agent'] = UA;
+    callback({ requestHeaders: headers });
   });
 
   // Web Audio 分析器需要可读的跨域媒体响应；仅为 B 站 CDN 补 CORS 响应头。
-  session.defaultSession.webRequest.onHeadersReceived((details, callback) => {
-    const host = new URL(details.url).hostname;
-    const hit = CDN_HOSTS.some((d) => host === d || host.endsWith('.' + d));
-    if (!hit) { callback({ responseHeaders: details.responseHeaders }); return; }
+  session.defaultSession.webRequest.onHeadersReceived({ urls: CDN_URL_PATTERNS }, (details, callback) => {
     const headers = { ...(details.responseHeaders || {}) };
-    Object.keys(headers).forEach((key) => {
+    for (const key of Object.keys(headers)) {
       if (key.toLowerCase() === 'access-control-allow-origin') delete headers[key];
-    });
+    }
     headers['Access-Control-Allow-Origin'] = ['*'];
     callback({ responseHeaders: headers });
   });
@@ -435,7 +585,7 @@ app.whenReady().then(() => {
       const revision = authSession.revision;
       const res = await biliFetch(url, opts);
       return observeAuthResponse(url, { status: res.status, body: opts.responseType === 'bytes'
-        ? Array.from(new Uint8Array(await res.arrayBuffer())) : await res.text() }, revision);
+        ? new Uint8Array(await res.arrayBuffer()) : await res.text() }, revision);
     } catch (e) {
       return { status: -1, body: String(e) };
     }
@@ -501,8 +651,14 @@ app.whenReady().then(() => {
     prepare: () => require('./app-updates').ensureUpdateConfiguration({ app, updater: require('electron-updater').autoUpdater }),
     read: () => readBiuStore()['biu-app-updates'],
     write: value => {
-      readBiuStore()['biu-app-updates'] = value;
-      if (!flushBiuStore()) throw new Error('更新设置保存失败');
+      const store = readBiuStore();
+      const prev = store['biu-app-updates'];
+      store['biu-app-updates'] = value;
+      if (!flushBiuStore()) {
+        if (prev === undefined) delete store['biu-app-updates'];
+        else store['biu-app-updates'] = prev;
+        throw new Error('更新设置保存失败');
+      }
     },
     notify: value => { if (mainWin && !mainWin.isDestroyed()) mainWin.webContents.send('app-update:status', value); },
     beforeInstall: () => { quitting = true; flushPendingStores(); },
@@ -552,7 +708,7 @@ app.whenReady().then(() => {
   const cloudApi = createBiliVideoApi({
     request: (url, options) => biliFetch(url, { ...options, noFallback: options?.method && options.method !== 'GET' }),
     uploadFetch: (url, options) => net.fetch(url, { ...options, headers: { ...options.headers, 'User-Agent': UA, Referer: REFERER } }),
-    csrf: async () => (await session.defaultSession.cookies.get({ url: REFERER })).find(c => c.name === 'bili_jct')?.value || '',
+    csrf: async () => (await getBiliCookiesMap()).get('bili_jct') || '',
     coverFile: path.join(cloudSource, 'cover.png'),
   });
   const videoCloud = createVideoCloudSync({
@@ -569,21 +725,24 @@ app.whenReady().then(() => {
   ipcMain.handle('video-cloud:run', (_event, readOnly = false) => videoCloud.run(readOnly === true, readOnly !== true).then(() => videoCloud.status()));
   ipcMain.handle('video-cloud:export', async () => {
     const recovery = videoCloud.exportRecovery();
-    const result = await dialog.showSaveDialog(mainWin, { title: '保存视频云同步恢复密钥', defaultPath: 'Biu-云同步恢复密钥.json', filters: [{name:'恢复密钥',extensions:['json']}] });
-    if (!result.canceled && result.filePath) fs.writeFileSync(result.filePath, JSON.stringify(recovery), {mode:0o600});
+    const parent = mainWin && !mainWin.isDestroyed() ? mainWin : undefined;
+    const result = await dialog.showSaveDialog(parent, { title: '保存视频云同步恢复密钥', defaultPath: 'Biu-云同步恢复密钥.json', filters: [{name:'恢复密钥',extensions:['json']}] });
+    if (!result.canceled && result.filePath) await fs.promises.writeFile(result.filePath, JSON.stringify(recovery), { mode: 0o600 });
     return { canceled: result.canceled };
   });
   ipcMain.handle('video-cloud:import', async () => {
-    const result = await dialog.showOpenDialog(mainWin, { title: '导入其他设备的云同步恢复密钥', properties:['openFile'], filters:[{name:'恢复密钥',extensions:['json']}] });
-    if (result.canceled) return videoCloud.status();
-    const file=result.filePaths[0];
-    if (fs.statSync(file).size > 8192) throw new Error('恢复密钥文件过大');
-    return videoCloud.importRecovery(JSON.parse(fs.readFileSync(file,'utf8')));
+    const parent = mainWin && !mainWin.isDestroyed() ? mainWin : undefined;
+    const result = await dialog.showOpenDialog(parent, { title: '导入其他设备的云同步恢复密钥', properties:['openFile'], filters:[{name:'恢复密钥',extensions:['json']}] });
+    if (result.canceled || !result.filePaths?.[0]) return videoCloud.status();
+    const file = result.filePaths[0];
+    if ((await fs.promises.stat(file)).size > 8192) throw new Error('恢复密钥文件过大');
+    return videoCloud.importRecovery(JSON.parse(await fs.promises.readFile(file, 'utf8')));
   });
   app.on('before-quit', () => videoCloud.stop());
-  ipcMain.handle('lan-sync:configure', (_e, scope, enabled) => {
-    if (!/^\d{0,20}$/.test(String(scope))) throw new Error('同步账号无效');
-    lanScope = String(scope);
+  ipcMain.handle('lan-sync:configure', (_e, scope = '', enabled) => {
+    const normalizedScope = scope == null ? '' : String(scope);
+    if (!/^\d{0,20}$/.test(normalizedScope)) throw new Error('同步账号无效');
+    lanScope = normalizedScope;
     videoCloud.setAccount(lanScope).catch(() => {});
     if (typeof enabled === 'boolean') {
       const before = readBiuStore()['biu-lan-auto'];
@@ -596,7 +755,10 @@ app.whenReady().then(() => {
   ipcMain.handle('lan-sync:status', () => lanSync.status());
   ipcMain.handle('lan-sync:stop', () => { lanScope = ''; lanSync.stop(); videoCloud.setAccount('').catch(() => {}); });
   // Re-advertise after an interface change or a transient discovery failure.
-  const lanRetry = setInterval(() => lanSync.configure(lanScope, lanEnabled).catch(() => {}), 15000);
+  const lanRetry = setInterval(() => {
+    if (!lanScope || !lanEnabled) return;
+    lanSync.configure(lanScope, lanEnabled).catch(() => {});
+  }, 15000);
   lanRetry.unref();
   app.on('before-quit', () => { clearInterval(lanRetry); lanSync.stop(); });
   lanSync.configure('', lanEnabled);
@@ -607,7 +769,8 @@ app.whenReady().then(() => {
     try {
       // 渲染层已从原始 44.1/48k 音频截取 clip 并重采样为真实 48kHz Float32，
       // 构造 AudioBuffer 形态（sampleRate + getChannelData）喂给 Encode
-      const audio48k = { sampleRate: 48000, getChannelData: () => new Float32Array(payload.pcm) };
+      const pcm = pcmToFloat32(payload?.pcm);
+      const audio48k = { sampleRate: 48000, getChannelData: () => pcm };
       const encoded = await require(path.join(__dirname, 'vendor/ncm/sandbox.bundle.cjs'))
         .Encode(audio48k, payload.from, payload.len, 0);
       // 直接 fetchWithFallback（不走 biliFetch，避免带 B 站 cookie；代理重置时自动直连重试）
@@ -649,19 +812,22 @@ app.whenReady().then(() => {
   ipcMain.handle('bili:post', async (_e, url, body = {}) => {
     const revision = authSession.revision;
     try {
-      const cookies = await session.defaultSession.cookies.get({ url: 'https://www.bilibili.com/' });
-      const csrf = ((cookies.find((c) => c.name === 'bili_jct') || {}).value) || '';
+      const parsed = parseHttpsUrl(url);
       const params = new URLSearchParams();
-      Object.entries(body).forEach(([key, value]) => {
+      Object.entries(body || {}).forEach(([key, value]) => {
         if (value !== undefined && value !== null) params.set(key, String(value));
       });
-      if (csrf && !params.has('csrf')) params.set('csrf', csrf);
-      const res = await biliFetch(url, {
+      if (BILI_AUTH_HOST.test(parsed.hostname)) {
+        const csrf = (await getBiliCookiesMap()).get('bili_jct') || '';
+        if (csrf && !params.has('csrf')) params.set('csrf', csrf);
+      }
+      const res = await biliFetch(parsed.href, {
         method: 'POST',
+        noFallback: true,
         headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
         body: params.toString(),
       });
-      return observeAuthResponse(url, { status: res.status, body: await res.text() }, revision);
+      return observeAuthResponse(parsed.href, { status: res.status, body: await res.text() }, revision);
     } catch (e) {
       return { status: -1, body: String(e) };
     }
@@ -691,11 +857,12 @@ app.whenReady().then(() => {
   ipcMain.handle('auth:qr-poll', async (_e, key) => {
     try {
       const url = 'https://passport.bilibili.com/x/passport-login/web/qrcode/poll?qrcode_key=' + encodeURIComponent(key);
-      const res = await biliFetch(url, { referer: 'https://passport.bilibili.com/login' });
+      const res = await biliFetch(url, { referer: 'https://passport.bilibili.com/login', noFallback: true });
       const json = JSON.parse(await res.text());
       if (json.code !== 0 || !json.data) throw new Error(json.message || '二维码轮询失败');
       const result = { ok: true, code: json.data.code, message: json.data.message || '' };
       if (json.data.code === 0) {
+        biliCookieMapCache = null;
         authSession.reset();
         result.auth = await getAuthStatus();
       }
@@ -712,6 +879,7 @@ app.whenReady().then(() => {
   const passportPost = async (url, params) => {
     const res = await biliFetch(url, {
       method: 'POST',
+      noFallback: true,
       referer: 'https://passport.bilibili.com/login',
       headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
       body: new URLSearchParams(params).toString(),
@@ -753,38 +921,63 @@ app.whenReady().then(() => {
   });
   ipcMain.handle('auth:logout', async () => {
     const authNames = new Set(['SESSDATA', 'bili_jct', 'DedeUserID', 'DedeUserID__ckMd5', 'sid']);
-    const cookies = await session.defaultSession.cookies.get({ url: 'https://www.bilibili.com/' });
+    const cookies = await session.defaultSession.cookies.get({ domain: 'bilibili.com' });
     await Promise.all(cookies.filter((cookie) => authNames.has(cookie.name)).map((cookie) =>
       session.defaultSession.cookies.remove('https://' + cookie.domain.replace(/^\./, '') + cookie.path, cookie.name)
     ));
+    biliCookieMapCache = null;
     const auth = { isLogin: false };
     authSession.reset(auth);
     return auth;
   });
 
-  // 图片转 dataURL：渲染层 canvas 取色用，避免跨域污染
+  // 图片转 dataURL：渲染层 canvas 取色用，避免跨域污染（带 32 项 LRU 缓存）
+  const imageCache = new Map();
   ipcMain.handle('bili:image', async (_e, url) => {
+    let controller = null, timer = null;
     try {
-      const res = await net.fetch(url, { headers: { 'User-Agent': UA, Referer: REFERER } });
+      const parsed = parseHttpsUrl(url);
+      const cached = imageCache.get(parsed.href);
+      if (cached) {
+        imageCache.delete(parsed.href);
+        imageCache.set(parsed.href, cached);
+        return cached;
+      }
+      controller = new AbortController();
+      timer = setTimeout(() => controller.abort(), 10000);
+      const res = await fetchWithFallback(parsed.href, {
+        headers: { 'User-Agent': UA, Referer: REFERER },
+        credentials: 'omit',
+        signal: controller.signal,
+      });
       if (!res.ok) return null;
+      const cl = Number(res.headers.get('content-length') || 0);
+      if (cl > 10 * 1024 * 1024) { try { res.body?.cancel?.().catch?.(() => {}); } catch {} return null; }
       const buf = Buffer.from(await res.arrayBuffer());
-      const mime = res.headers.get('content-type') || 'image/jpeg';
-      return `data:${mime};base64,${buf.toString('base64')}`;
+      if (buf.byteLength > 10 * 1024 * 1024) return null;
+      const mime = (res.headers.get('content-type') || 'image/jpeg').split(';')[0].trim();
+      const dataUrl = `data:${mime};base64,${buf.toString('base64')}`;
+      imageCache.set(parsed.href, dataUrl);
+      if (imageCache.size > 32) imageCache.delete(imageCache.keys().next().value);
+      return dataUrl;
     } catch (e) {
       return null;
+    } finally {
+      clearTimeout(timer);
     }
   });
 
-  const shareImage = (dataUrl) => {
+  const sharePngBuffer = (dataUrl) => {
     if (typeof dataUrl !== 'string' || !/^data:image\/png;base64,/.test(dataUrl) || dataUrl.length > 20_000_000) {
       throw new Error('分享卡片数据无效');
     }
-    const image = nativeImage.createFromDataURL(dataUrl);
+    const buf = Buffer.from(dataUrl.slice('data:image/png;base64,'.length), 'base64');
+    const image = nativeImage.createFromBuffer(buf);
     if (image.isEmpty()) throw new Error('分享卡片生成失败');
-    return image;
+    return { buf, image };
   };
   ipcMain.handle('share-card:copy', (_event, dataUrl) => {
-    clipboard.writeImage(shareImage(dataUrl));
+    clipboard.writeImage(sharePngBuffer(dataUrl).image);
     return { ok: true };
   });
   ipcMain.handle('share-link:copy', (_event, value) => {
@@ -794,19 +987,26 @@ app.whenReady().then(() => {
     return { ok: true };
   });
   ipcMain.handle('share-card:save', async (_event, { dataUrl, filename }) => {
-    const image = shareImage(dataUrl);
-    const result = await dialog.showSaveDialog(mainWin, {
+    const { buf } = sharePngBuffer(dataUrl);
+    const parent = mainWin && !mainWin.isDestroyed() ? mainWin : undefined;
+    const result = await dialog.showSaveDialog(parent, {
       defaultPath: String(filename || 'Biu-Player-分享卡片.png').replace(/[\\/:*?"<>|]/g, '-'),
       filters: [{ name: 'PNG 图片', extensions: ['png'] }],
     });
     if (result.canceled || !result.filePath) return { ok: false, canceled: true };
-    fs.writeFileSync(result.filePath, image.toPNG());
+    await fs.promises.writeFile(result.filePath, buf);
     return { ok: true, path: result.filePath };
   });
 
   ipcMain.handle('download:start', async (_e, { url, audioUrl, filename }) => {
     try {
-      const { canceled, filePath } = await dialog.showSaveDialog(mainWin, { defaultPath: filename || 'biu-download.mp4' });
+      for (const addr of audioUrl ? [url, audioUrl] : [url]) {
+        const parsed = parseHttpsUrl(addr);
+        if (!DOWNLOAD_HOST.test(parsed.hostname)) throw new Error('无效的视频地址');
+      }
+      const safeName = String(filename || 'biu-download.mp4').replace(/[\\/:*?"<>|]/g, '-');
+      const parent = mainWin && !mainWin.isDestroyed() ? mainWin : undefined;
+      const { canceled, filePath } = await dialog.showSaveDialog(parent, { defaultPath: safeName });
       if (canceled || !filePath) return { ok: false, canceled: true };
       const runtime = app.isPackaged ? path.join(process.resourcesPath, 'cloud-video/runtime') : path.join(__dirname, 'dist/cloud-runtime');
       return await saveVideo({ url, audioUrl, filePath, fetch: (...args) => net.fetch(...args),
@@ -820,30 +1020,42 @@ app.whenReady().then(() => {
   });
 
   // ---------- 桌面歌词悬浮窗 ----------
+  let lastLyricPayload = null;
   ipcMain.on('lyric:toggle', (_e, on) => {
-    if (on && !lyricWin) {
-      lyricWin = new BrowserWindow({
+    if (on && (!lyricWin || lyricWin.isDestroyed())) {
+      const win = new BrowserWindow({
         width: 880, height: 112,
         frame: false, transparent: true, hasShadow: false,
         alwaysOnTop: true, skipTaskbar: true, resizable: true,
         minimizable: false, maximizable: false, fullscreenable: false,
         webPreferences: { preload: path.join(__dirname, 'lyric-preload.js') },
       });
-      lyricWin.setAlwaysOnTop(true, 'screen-saver');
-      lyricWin.setVisibleOnAllWorkspaces(true, { visibleOnFullScreen: true });
-      lyricWin.loadFile(path.join(__dirname, 'lyric.html'));
-      lyricWin.on('closed', () => {
-        lyricWin = null;
-        if (mainWin) mainWin.webContents.send('lyric:closed');
+      lyricWin = win;
+      win.setAlwaysOnTop(true, 'screen-saver');
+      win.setVisibleOnAllWorkspaces(true, { visibleOnFullScreen: true });
+      win.webContents.on('did-finish-load', () => {
+        if (lastLyricPayload && lyricWin === win && !win.isDestroyed()) {
+          win.webContents.send('lyric:line', lastLyricPayload);
+        }
+      });
+      win.loadFile(path.join(__dirname, 'lyric.html'));
+      win.on('closed', () => {
+        if (lyricWin === win) lyricWin = null;
+        if (mainWin && !mainWin.isDestroyed()) mainWin.webContents.send('lyric:closed');
       });
     } else if (!on && lyricWin) {
-      lyricWin.close();
+      const win = lyricWin;
       lyricWin = null;
+      if (!win.isDestroyed()) win.close();
     }
   });
   // 主窗 → 歌词窗：同步当前歌词行
   ipcMain.on('lyric:line', (_e, payload) => {
-    if (lyricWin) lyricWin.webContents.send('lyric:line', payload);
+    if (payload && !payload.tick) lastLyricPayload = payload;
+    else if (payload && lastLyricPayload) lastLyricPayload = { ...lastLyricPayload, time: payload.time, playing: payload.playing };
+    if (lyricWin && !lyricWin.isDestroyed() && !lyricWin.webContents.isLoading()) {
+      lyricWin.webContents.send('lyric:line', payload);
+    }
   });
 
   createWindow();
@@ -854,6 +1066,6 @@ app.whenReady().then(() => {
 });
 
 app.on('window-all-closed', () => {
-  if (lyricWin) { lyricWin.close(); lyricWin = null; }
+  if (lyricWin) { if (!lyricWin.isDestroyed?.()) lyricWin.close(); lyricWin = null; }
   if(!keepCloudRunning)app.quit();
 });

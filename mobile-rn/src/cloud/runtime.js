@@ -34,8 +34,7 @@ export function createMobileVideoRuntime() {
         const response=await download.downloadAsync();ensureActive(signal);
         if(!response || response.status!==200)throw Error('云端视频下载失败');
         const proof=await native.decode(downloadFile.uri,request.snapshotId);ensureActive(signal);
-        const library=await backgroundCompute('unseal',proof.payload,request.key,request.snapshotId);ensureActive(signal);
-        const raw=await backgroundCompute('stringify',library);ensureActive(signal);
+        const raw=await backgroundCompute('unsealRaw',proof.payload,request.key,request.snapshotId);ensureActive(signal);
         await fs.promises.writeFile(request.output,raw);
         ensureActive(signal);
         const result={passed:true,receivedBytes:received,totalBytes:total,downloadFraction:1,scannedFrames:proof.scannedFrames,snapshotId:request.snapshotId};

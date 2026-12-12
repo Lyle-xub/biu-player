@@ -19,9 +19,21 @@
   const fallback = { id: 'literature', label: '偶然与共鸣', word: 'SERENDIPITY', category: 'd', color: '#8a7c62', match: /生活|日常|故事/ };
   const escape = (text) => String(text ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
   function themeFor(profile) {
-    return themes.map((theme) => ({ theme, score: (profile?.tags || []).reduce((sum, tag) =>
-      sum + (theme.match.test(tag.name) ? Number(tag.weight) || 0 : 0), 0) }))
-      .filter((item) => item.score > 0).sort((a, b) => b.score - a.score)[0]?.theme || fallback;
+    const profileTags = profile?.tags || [];
+    let bestTheme = fallback, bestScore = 0;
+    for (let i = 0; i < themes.length; i++) {
+      const theme = themes[i];
+      let score = 0;
+      for (let j = 0; j < profileTags.length; j++) {
+        const tag = profileTags[j];
+        if (typeof tag?.name === 'string' && theme.match.test(tag.name)) {
+          const w = Number(tag.weight);
+          if (Number.isFinite(w)) score += w;
+        }
+      }
+      if (score > bestScore) { bestScore = score; bestTheme = theme; }
+    }
+    return bestTheme;
   }
   function artwork(profile) {
     const theme = themeFor(profile);
@@ -67,7 +79,7 @@
             { signal: controller.signal, credentials: 'omit' });
           if (!response.ok) throw new Error('语录暂时无法连接');
           const data = await response.json();
-          if (typeof data.hitokoto !== 'string' || !data.hitokoto.trim() || data.hitokoto.length > 120) throw new Error('语录格式有误');
+          if (typeof data?.hitokoto !== 'string' || !data.hitokoto.trim() || data.hitokoto.length > 120) throw new Error('语录格式有误');
           return { text: data.hitokoto.trim(), from: String(data.from || '一言').slice(0, 80), author: String(data.from_who || '').slice(0, 40) };
         } finally { clearTimeout(timer); }
       })).then((results) => {
@@ -80,8 +92,17 @@
       promise.catch(() => { if (cache.get(theme.id) === entry) cache.delete(theme.id); });
     }
     const quotes = await entry.promise;
-    const score = (quote) => (profile?.tags || []).reduce((sum, tag) => sum +
-      (`${quote.text} ${quote.from}`.toLowerCase().includes(tag.name.toLowerCase()) ? Number(tag.weight) || 0 : 0), 0);
+    const score = (quote) => {
+      const haystack = `${quote.text} ${quote.from}`.toLowerCase();
+      let sum = 0;
+      for (const tag of profile?.tags || []) {
+        const name = typeof tag?.name === 'string' ? tag.name.toLowerCase() : '';
+        if (!name || !haystack.includes(name)) continue;
+        const w = Number(tag.weight);
+        if (Number.isFinite(w)) sum += w;
+      }
+      return sum;
+    };
     return [...quotes].sort((a, b) => score(b) - score(a))[0];
   }
   return { artwork, themeFor, quoteFor };

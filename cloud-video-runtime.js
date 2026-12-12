@@ -12,44 +12,104 @@ function createVideoRuntime({ source, runtime = path.join(source, 'runtime'), st
   // Ignore host Python settings and user-installed modules; never install at runtime.
   const pythonArgs = ['-E', '-s', '-B', '-X', 'utf8'];
   let preparing;
+  function killTree(child) {
+    if (windows) {
+      if (child.pid) {
+        try {
+          const killer = spawn('taskkill', ['/PID', String(child.pid), '/T', '/F'], { windowsHide: true, stdio: 'ignore' });
+          killer.on('error', () => { try { child.kill('SIGKILL'); } catch {} });
+          return;
+        } catch {}
+      }
+      try { child.kill('SIGKILL'); } catch {}
+      return;
+    }
+    try { process.kill(-child.pid, 'SIGKILL'); } catch { try { child.kill('SIGKILL'); } catch {} }
+  }
   function command(bin, args, signal, input, onLine = () => {}, extraEnv = {}) {
     return new Promise((resolve, reject) => {
       if (signal?.aborted) return reject(new Error('同步已停止'));
       const child = spawn(bin, args, { cwd: source, env: { ...env, ...extraEnv }, stdio: ['pipe', 'pipe', 'pipe'], detached: !windows, windowsHide: true });
-      let buffer = '', error = '', settled = false;
-      const cancel = () => { try { process.kill(-child.pid, 'SIGKILL'); } catch { child.kill('SIGKILL'); } };
+      const decoder = typeof TextDecoder === 'function' ? new TextDecoder('utf-8') : null;
+      let buffer = '', abortReason = '', settled = false;
+      const fail = (err) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(deadline);
+        signal?.removeEventListener('abort', onAbort);
+        reject(err);
+      };
+      const cancel = (reason = '') => {
+        if (reason && !abortReason) abortReason = reason;
+        killTree(child);
+      };
+      const onAbort = () => cancel('abort');
       let deadline;
-      const progress = () => { clearTimeout(deadline); deadline = setTimeout(cancel, 10*60*1000); deadline.unref?.(); };
+      const progress = () => { clearTimeout(deadline); deadline = setTimeout(() => cancel('timeout'), 10*60*1000); deadline.unref?.(); };
       progress();
-      signal?.addEventListener('abort', cancel, { once: true });
+      signal?.addEventListener('abort', onAbort, { once: true });
+      const dispatchLine = (line) => {
+        try { onLine(line); } catch (err) { cancel('callback'); fail(err); }
+      };
       child.stdout.on('data', chunk => {
+        if (settled) return;
         progress();
-        buffer += chunk.toString();
+        buffer += typeof chunk === 'string' ? chunk : (decoder ? decoder.decode(chunk, { stream: true }) : chunk.toString());
         let at;
-        while ((at = buffer.indexOf('\n')) >= 0) { onLine(buffer.slice(0, at)); buffer = buffer.slice(at + 1); }
-        if (buffer.length > 1024 * 1024) { error = '同步组件输出超出限制'; cancel(); }
+        while ((at = buffer.indexOf('\n')) >= 0) {
+          const line = buffer.slice(0, at);
+          buffer = buffer.slice(at + 1);
+          dispatchLine(line);
+          if (settled) return;
+        }
+        if (buffer.length > 1024 * 1024) cancel('limit');
       });
-      child.stderr.on('data', chunk => { error = (error + chunk.toString()).slice(-4000); });
+      child.stderr.on('data', () => {});
       child.stdin.on('error', () => {});
-      child.once('error', () => { settled = true; clearTimeout(deadline);signal?.removeEventListener('abort', cancel); reject(new Error('无法启动内置同步组件，请重新安装完整版本')); });
+      child.once('error', () => fail(new Error('无法启动内置同步组件，请重新安装完整版本')));
       child.once('close', code => {
         clearTimeout(deadline);
-        signal?.removeEventListener('abort', cancel);
+        signal?.removeEventListener('abort', onAbort);
         if (settled) return;
-        if (code !== 0) reject(new Error(signal?.aborted ? '同步已停止' : '内置同步组件执行失败，请检查磁盘空间或重新安装完整版本'));
-        else resolve();
+        if (code === 0) {
+          if (decoder) buffer += decoder.decode();
+          if (buffer) dispatchLine(buffer);
+          if (!settled) { settled = true; resolve(); }
+          return;
+        }
+        const message = signal?.aborted || abortReason === 'abort'
+          ? '同步已停止'
+          : abortReason === 'timeout'
+            ? '同步组件长时间无响应，请稍后重试'
+            : abortReason === 'limit'
+              ? '同步组件输出超出限制'
+              : '内置同步组件执行失败，请检查磁盘空间或重新安装完整版本';
+        fail(new Error(message));
       });
       child.stdin.end(input || '');
     });
   }
   async function ensure(signal) {
-    if (preparing) return preparing;
-    preparing = (async () => {
-      if (![python, ffmpeg, native, certificate].every(p => fs.existsSync(p))) throw new Error('缺少内置同步组件，请安装完整版本；源码运行请先执行 npm run build:cloud');
-      await command(ffmpeg, ['-version'], signal);
-      await command(python, [...pythonArgs, '-c', 'import ctypes,os,cryptography,numpy,PIL,reedsolo,certifi; assert ctypes.CDLL(os.environ["BIU_WIREHAIR"]).wirehair_init_(2)==0'], signal);
-    })().catch(error => { preparing = null; throw error; });
-    return preparing;
+    if (signal?.aborted) throw new Error('同步已停止');
+    if (!preparing) {
+      preparing = (async () => {
+        if (![python, ffmpeg, native, certificate].every(p => fs.existsSync(p))) throw new Error('缺少内置同步组件，请安装完整版本；源码运行请先执行 npm run build:cloud');
+        await Promise.all([
+          command(ffmpeg, ['-version'], null),
+          command(python, [...pythonArgs, '-c', 'import ctypes,os,cryptography,numpy,PIL,reedsolo,certifi; assert ctypes.CDLL(os.environ["BIU_WIREHAIR"]).wirehair_init_(2)==0'], null),
+        ]);
+      })().catch(error => { preparing = null; throw error; });
+    }
+    if (!signal) return preparing;
+    return new Promise((resolve, reject) => {
+      const onAbort = () => reject(new Error('同步已停止'));
+      if (signal.aborted) return onAbort();
+      signal.addEventListener('abort', onAbort, { once: true });
+      preparing.then(
+        val => { signal.removeEventListener('abort', onAbort); resolve(val); },
+        err => { signal.removeEventListener('abort', onAbort); reject(err); },
+      );
+    });
   }
   async function run(request, signal, onEvent) {
     await ensure(signal, onEvent);

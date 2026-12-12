@@ -24,7 +24,10 @@ export function defaultCoverSeed(id, base = 20, variants = 12) {
   return base + (hash >>> 0) % variants;
 }
 
+const coverDesignCache = new Map();
 export function coverDesign(seed) {
+  const cached = coverDesignCache.get(seed);
+  if (cached) return cached;
   const r = mulberry(seed * 7919 + 13);
   const h1 = Math.floor(r() * 360);
   const h2 = (h1 + 40 + r() * 80) % 360;
@@ -38,10 +41,13 @@ export function coverDesign(seed) {
   const ellipseX = 30 + r() * 40;
   const gradientX = r() > 0.5 ? 1 : 0;
   const shape = Math.floor(r() * 4);
-  return { c1, c2, c3, circleX, circleY, waveY, ellipseX, gradientX, shape };
+  const design = { c1, c2, c3, circleX, circleY, waveY, ellipseX, gradientX, shape };
+  if (coverDesignCache.size > 128) coverDesignCache.delete(coverDesignCache.keys().next().value);
+  coverDesignCache.set(seed, design);
+  return design;
 }
 
-export default function DefaultCover({ seed = 1, style }) {
+const DefaultCover = React.memo(function DefaultCover({ seed = 1, style }) {
   const d = coverDesign(seed);
   const gradientId = `default-cover-${seed}`;
   return (
@@ -78,7 +84,9 @@ export default function DefaultCover({ seed = 1, style }) {
       </Svg>
     </View>
   );
-}
+});
+
+export default DefaultCover;
 
 const styles = StyleSheet.create({
   frame: { overflow: 'hidden' },

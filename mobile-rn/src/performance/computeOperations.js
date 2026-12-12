@@ -21,7 +21,15 @@ export function compute(operation, ...args) {
     }
     case 'stringify': return JSON.stringify(args[0]);
     case 'libraryNormalize': return library.normalize(...args);
+    case 'libraryNormalizeRaw': return library.normalize(JSON.parse(args[0]), args[1]);
     case 'libraryReconcile': return library.reconcile(...args);
+    case 'lanSyncMerge': {
+      const before = library.normalize(args[1]);
+      const merged = library.reconcile(args[0] || null, before, args[2]);
+      const beforeRev = md5(JSON.stringify(before));
+      const mergedRev = md5(JSON.stringify(merged));
+      return { before, merged, unchanged: beforeRev === mergedRev, revision: mergedRev };
+    }
     case 'libraryChanges': {
       const current = args[2];
       const next = library.reconcile(...args);
@@ -58,6 +66,7 @@ export function compute(operation, ...args) {
       return { payload: result.payload.toString('base64'), snapshotId: result.snapshotId };
     }
     case 'unseal': return unseal(Buffer.from(args[0], 'base64'), Buffer.from(args[1], 'hex'), args[2]);
+    case 'unsealRaw': return JSON.stringify(unseal(Buffer.from(args[0], 'base64'), Buffer.from(args[1], 'hex'), args[2]));
     default: throw Error('Unknown background operation: ' + operation);
   }
 }

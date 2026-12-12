@@ -15,6 +15,34 @@ import VideoPane from '../components/VideoPane';
 import RemoteImage from '../components/RemoteImage';
 import { IconBack, IconPause, IconPlay } from '../components/icons';
 
+const VideoProgressSection = React.memo(function VideoProgressSection({ seekTo }) {
+  const { position, duration } = usePlaybackProgress();
+  const barWidth = useRef(1);
+  const progress = duration > 0 ? Math.max(0, Math.min(1, position / duration)) : 0;
+  const seekAt = (evt) => {
+    if (!duration) return;
+    const ratio = Math.max(0, Math.min(1, evt.nativeEvent.locationX / Math.max(1, barWidth.current)));
+    seekTo(ratio * duration);
+  };
+  return (
+    <>
+      <View
+        style={styles.progressZone}
+        onLayout={(e) => { barWidth.current = e.nativeEvent.layout.width || 1; }}
+        onStartShouldSetResponder={() => true}
+        onResponderGrant={seekAt}
+        onResponderMove={seekAt}
+      >
+        <View style={styles.progressTrack}>
+          <View style={[styles.progressFill, { width: `${progress * 100}%` }]} />
+        </View>
+        <View style={[styles.progressThumb, { left: `${progress * 100}%` }]} />
+      </View>
+      <Text style={styles.time}>{fmtDur(position)} / {fmtDur(duration)}</Text>
+    </>
+  );
+});
+
 export default function VideoScreen({ route, navigation }) {
   const transition = useMediaTransition(navigation);
   const focused = useIsFocused();
@@ -22,23 +50,13 @@ export default function VideoScreen({ route, navigation }) {
   const {
     current, playing, buffering, playError, togglePlay, seekTo, player,
   } = usePlayer(['current', 'playing', 'buffering', 'playError', 'togglePlay', 'seekTo', 'player']);
-  const { position, duration } = usePlaybackProgress();
   // 路由参数里的 track 可能与当前曲目错位（切过歌）：画面跟随 current，元信息优先 current
   const track = current || routeTrack;
-
-  const barWidth = useRef(1);
-
-  const progress = duration > 0 ? Math.min(1, position / duration) : 0;
-
-  const seekAt = (evt) => {
-    if (!duration) return;
-    seekTo((evt.nativeEvent.locationX / barWidth.current) * duration);
-  };
 
   return (
     <Animated.View style={[styles.viewport, transition.viewportStyle]} onLayout={transition.onLayout}>
       <Animated.View style={[styles.root, transition.style]}>
-        <RemoteImage uri={track.pic} width={720} height={1280}
+        <RemoteImage uri={track.pic} width={180} height={320}
           style={StyleSheet.absoluteFill} blurRadius={50} />
         <View style={[StyleSheet.absoluteFill, { backgroundColor: 'rgba(6,7,5,0.62)' }]} />
 
@@ -67,7 +85,7 @@ export default function VideoScreen({ route, navigation }) {
             </View>
 
             <View style={{ paddingHorizontal: 16 }}>
-              <VideoActionBar track={track} onShowLyrics={() => navigation.popTo('Player', { showLyrics: true })} />
+              <VideoActionBar track={track} onShowLyrics={() => navigation.navigate('Player', { showLyrics: true })} />
             </View>
             <View style={styles.controls}>
               <TouchableOpacity
@@ -77,19 +95,7 @@ export default function VideoScreen({ route, navigation }) {
               >
                 {playing ? <IconPause size={26} color="#fff" /> : <IconPlay size={26} color="#fff" />}
               </TouchableOpacity>
-              <View
-                style={styles.progressZone}
-                onLayout={(e) => { barWidth.current = e.nativeEvent.layout.width; }}
-                onStartShouldSetResponder={() => true}
-                onResponderGrant={seekAt}
-                onResponderMove={seekAt}
-              >
-                <View style={styles.progressTrack}>
-                  <View style={[styles.progressFill, { width: `${progress * 100}%` }]} />
-                </View>
-                <View style={[styles.progressThumb, { left: `${progress * 100}%` }]} />
-              </View>
-              <Text style={styles.time}>{fmtDur(position)} / {fmtDur(duration)}</Text>
+              <VideoProgressSection seekTo={seekTo} />
             </View>
           </ScrollView>
         </View>

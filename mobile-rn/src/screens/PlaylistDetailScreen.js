@@ -16,7 +16,7 @@ import { IconBack, IconEdit, IconPlaylist } from '../components/icons';
 
 export default function PlaylistDetailScreen({ navigation, route }) {
   const { mediaId, title, intro } = route.params || {};
-  const { playQueue, current, account, resolveTrackUp } = usePlayer();
+  const { playQueue, current, account, resolveTrackUp } = usePlayer(['playQueue', 'current', 'account', 'resolveTrackUp']);
   const openUp = (track) => openTrackUp(navigation, track, resolveTrackUp);
   const [folder, setFolder] = useState({ id: mediaId, title, desc: intro || '' });
   const [editor, setEditor] = useState(false);

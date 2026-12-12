@@ -2,7 +2,7 @@
  * AsyncStorage biu.history），TrackRow 复用，点行整列表入队播放。
  */
 import React from 'react';
-import { ScrollView, StyleSheet, Text, TouchableOpacity, View } from 'react-native';
+import { FlatList, StyleSheet, Text, TouchableOpacity, View } from 'react-native';
 import { SafeAreaView } from 'react-native-safe-area-context';
 import { colors } from '../theme';
 import { usePlayer } from '../player/PlayerContext';
@@ -12,7 +12,7 @@ import TrackRow from '../components/TrackRow';
 import { IconBack, IconClock } from '../components/icons';
 
 export default function HistoryScreen({ navigation }) {
-  const { history, playQueue, current, resolveTrackUp } = usePlayer();
+  const { history, playQueue, current, resolveTrackUp } = usePlayer(['history', 'playQueue', 'current', 'resolveTrackUp']);
   const openUp = (track) => openTrackUp(navigation, track, resolveTrackUp);
 
   return (
@@ -24,24 +24,26 @@ export default function HistoryScreen({ navigation }) {
         <Text style={styles.title}>最近播放</Text>
         <Text style={styles.count}>{history.length ? `${history.length} 首` : ''}</Text>
       </View>
-      <ScrollView contentContainerStyle={styles.content}>
-        {history.length ? (
-          history.map((t, i) => (
-            <TrackRow
-              key={trackKeyOf(t) || i}
-              track={t}
-              active={trackKeyOf(current) === trackKeyOf(t)}
-              onPress={() => playQueue(history, i)}
-              onPressUp={canOpenTrackUp(t) ? () => openUp(t) : undefined}
-            />
-          ))
-        ) : (
+      <FlatList
+        data={history}
+        keyExtractor={(t, i) => String(trackKeyOf(t) || i)}
+        contentContainerStyle={styles.content}
+        initialNumToRender={12} maxToRenderPerBatch={8} windowSize={5}
+        renderItem={({ item: t, index: i }) => (
+          <TrackRow
+            track={t}
+            active={trackKeyOf(current) === trackKeyOf(t)}
+            onPress={() => playQueue(history, i)}
+            onPressUp={canOpenTrackUp(t) ? () => openUp(t) : undefined}
+          />
+        )}
+        ListEmptyComponent={(
           <View style={styles.emptyBox}>
             <IconClock size={30} color={colors.text3} />
             <Text style={styles.empty}>还没有播放记录{'\n'}随便点一首歌就会出现在这里</Text>
           </View>
         )}
-      </ScrollView>
+      />
     </SafeAreaView>
   );
 }

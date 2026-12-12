@@ -23,10 +23,21 @@ export default function SplitPanel({ source, onClose }) {
   </BottomSheet>;
 }
 
+function SplitClockBridge({ web, source, ready }) {
+  const { current, playing, buffering } = usePlayer(['current', 'playing', 'buffering']);
+  const progress = usePlaybackProgress();
+  useEffect(() => {
+    if (!ready) return;
+    const same = current?.bvid === source.bvid && Number(current?.cid) === Number(source.cid);
+    const position = same ? progress.position + (segmentRange(current)?.from || 0) : 0;
+    web.current?.injectJavaScript(`window.splitClock?.(${position},${same && playing && !buffering});true;`);
+  }, [ready, progress.position, playing, buffering, current, source, web]);
+  return null;
+}
+
 function Editor({ source, onClose }) {
   const navigation = useNavigation();
-  const playback = usePlayer();
-  const progress = usePlaybackProgress();
+  const playback = usePlayer(['account', 'current', 'seekTo', 'resume', 'playQueue']);
   const playerRef = useRef(playback);
   playerRef.current = playback;
   const web = useRef(null);
@@ -60,12 +71,6 @@ function Editor({ source, onClose }) {
     const timer = setTimeout(() => setError('分切编辑器加载超时，请重试'), 15000);
     return () => clearTimeout(timer);
   }, [ready, generation]);
-  useEffect(() => {
-    if (!ready) return;
-    const same = playback.current?.bvid === source.bvid && Number(playback.current?.cid) === Number(source.cid);
-    const position = same ? progress.position + (segmentRange(playback.current)?.from || 0) : 0;
-    web.current?.injectJavaScript(`window.splitClock?.(${position},${same && playback.playing && !playback.buffering});true;`);
-  }, [ready, progress.position, playback.playing, playback.buffering, playback.current, source]);
 
   const fetchJson = async (url, body, headers) => {
     const controller = new AbortController();
@@ -149,6 +154,7 @@ function Editor({ source, onClose }) {
     throw new Error('未知分切操作');
   };
   return <View style={styles.editor}>
+    <SplitClockBridge web={web} source={source} ready={ready} />
     <View style={styles.header}><Text style={styles.title}>MixSplitR 分切</Text>
       <TouchableOpacity accessibilityRole="button" accessibilityLabel="关闭分切面板" onPress={onClose}><Text style={styles.action}>完成</Text></TouchableOpacity>
     </View>

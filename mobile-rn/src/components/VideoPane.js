@@ -2,7 +2,7 @@
  * 固定 16:9 完整显示画面；封面图的模糊副本形成同色系边框与柔光。
  * 不持有 player——单 player 架构下 player 来自 PlayerContext，两个屏只是显示同一画面。
  */
-import React from 'react';
+import React, { useMemo } from 'react';
 import { ActivityIndicator, StyleSheet, Text, View } from 'react-native';
 import { VideoView } from 'expo-video';
 import { Image as ExpoImage } from 'expo-image';
@@ -11,12 +11,15 @@ import { imageHeaders } from '../api/client';
 import { optimizedImageUri } from './RemoteImage';
 
 export default function VideoPane({ player, buffering, error, cover, style, visible = true, isLive = false, children }) {
+  const blurSource = useMemo(() => (
+    cover ? { uri: optimizedImageUri(cover, 320, 180), headers: imageHeaders() } : null
+  ), [cover]);
   return (
     <View style={[styles.videoWrap, style]}>
-      {cover ? <ExpoImage pointerEvents="none" source={{ uri: optimizedImageUri(cover, 1280, 720), headers: imageHeaders() }}
+      {blurSource ? <ExpoImage pointerEvents="none" source={blurSource}
         style={styles.coverGlow} contentFit="cover" blurRadius={28} /> : null}
       <View style={styles.frame}>
-        {cover ? <ExpoImage pointerEvents="none" source={{ uri: optimizedImageUri(cover, 1280, 720), headers: imageHeaders() }}
+        {blurSource ? <ExpoImage pointerEvents="none" source={blurSource}
           style={StyleSheet.absoluteFill} contentFit="cover" blurRadius={18} /> : null}
         <View style={styles.surface}>
           {visible ? <VideoView

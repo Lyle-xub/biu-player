@@ -9,7 +9,7 @@ const MODE_LABELS = { loop: '列表循环', single: '单曲循环', shuffle: '�
 
 // Both player entries render this content inside the shared, inset-aware BottomSheet.
 export default function PlaybackQueue({ onClose }) {
-  const { queue, index, playIndex, playMode, setPlayMode } = usePlayer();
+  const { queue, index, playIndex, playMode, setPlayMode } = usePlayer(['queue', 'index', 'playIndex', 'playMode', 'setPlayMode']);
   const nextMode = PLAY_MODES[(PLAY_MODES.indexOf(playMode) + 1) % PLAY_MODES.length];
 
   return <>

@@ -28,6 +28,8 @@
 */
 
 #include "gf256.h"
+#include <atomic>
+#include <mutex>
 
 #ifdef LINUX_ARM
 #include <unistd.h>
@@ -347,7 +349,8 @@ static void gf256_architecture_init()
 
 // Context object for GF(2^^8) math
 GF256_ALIGNED gf256_ctx GF256Ctx;
-static bool Initialized = false;
+static std::atomic<bool> Initialized{false};
+static std::mutex InitializedMutex;
 
 
 //------------------------------------------------------------------------------
@@ -625,9 +628,12 @@ extern "C" int gf256_init_(int version)
         return -1; // User's header does not match library version.
 
     // Avoid multiple initialization
-    if (Initialized)
+    if (Initialized.load(std::memory_order_acquire))
         return 0;
-    Initialized = true;
+
+    std::lock_guard<std::mutex> lock(InitializedMutex);
+    if (Initialized.load(std::memory_order_relaxed))
+        return 0;
 
     if (!IsExpectedEndian())
         return -2; // Unexpected byte order.
@@ -643,6 +649,7 @@ extern "C" int gf256_init_(int version)
     if (!gf256_self_test())
         return -3; // Self-test failed (perhaps untested configuration)
 
+    Initialized.store(true, std::memory_order_release);
     return 0;
 }
 

@@ -11,7 +11,7 @@ import CollectionToolbar, { useCollectionView } from '../components/CollectionTo
 import { IconBack, IconPlaylist } from '../components/icons';
 
 export default function MusicLibraryScreen({ navigation }) {
-  const { libraryTracks, playQueue, current, resolveTrackUp } = usePlayer();
+  const { libraryTracks, playQueue, current, resolveTrackUp } = usePlayer(['libraryTracks', 'playQueue', 'current', 'resolveTrackUp']);
   const openUp = (track) => openTrackUp(navigation, track, resolveTrackUp);
   const collection = useCollectionView(libraryTracks);
   const actions = useTrackActions('library');

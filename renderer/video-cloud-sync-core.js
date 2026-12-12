@@ -17,7 +17,10 @@ function createVideoCloudSync({ directory, api, runtime, auth, readLibrary, writ
   const digest = value => compute ? compute('libraryFingerprint', value) : Promise.resolve(fingerprint(value));
   const parse = raw => compute ? compute('parse', raw) : Promise.resolve(JSON.parse(raw));
   const stringify = value => compute ? compute('stringify', value) : Promise.resolve(JSON.stringify(value));
+  const hashJson = async value => crypto.createHash('sha256').update(await stringify(value)).digest('hex');
   let scope='', config=null, running=null, controller=null, timer=null, logs=[], progress={}, preview='', decoded='', error='', paused=false;
+  let accountGeneration = 0, configChain = Promise.resolve();
+  let lastContinuousEmit = 0, lastPhase = '';
   const fileFor = s => path.join(directory,s,'state.json');
   async function load(s) {
     const file=fileFor(s);
@@ -38,8 +41,8 @@ function createVideoCloudSync({ directory, api, runtime, auth, readLibrary, writ
     return value;
   }
   let saving = Promise.resolve();
-  const save = () => {
-    const file = fileFor(scope), value = { ...config, heads: { ...config.heads }, slots: { ...config.slots },
+  const save = (targetScope = scope) => {
+    const file = fileFor(targetScope), value = { ...config, heads: { ...config.heads }, slots: { ...config.slots },
       ...(config.history ? { history: { ...config.history } } : {}) };
     const operation = saving.catch(() => {}).then(async () => atomic(file, await stringify(value)));
     saving = operation;
@@ -70,21 +73,33 @@ function createVideoCloudSync({ directory, api, runtime, auth, readLibrary, writ
       preview,decoded,error,progress,logs:logs.slice(-140)};
   }
   const publish = () => onStatus(status());
+  const CONTINUOUS_TYPES = new Set(['encode', 'upload', 'download', 'frame', 'symbol']);
   function emit(event) {
+    const verifiedSuffix = [
+      event.verifiedSeconds != null ? `${event.verifiedSeconds}s` : '',
+      event.downloadFraction != null ? `已读取 ${(100 * event.downloadFraction).toFixed(1)}%` : '',
+    ].filter(Boolean).join(' · ');
     const labels={setup:event.message,encode:event.message || `生成网格 ${event.frames}/${event.total}`,upload:`上传 ${event.bytes}/${event.total} 字节`,
       download:`读取 ${event.bytes}/${event.total || '?'} 字节`,frame:`解码第 ${event.frame} 帧 · ${event.mediaSeconds}s`,
-      symbol:`有效数据包 ${event.symbols}/${event.needed}`,verified:`AES-GCM 与数据摘要验证通过${event.verifiedSeconds!=null?` · ${event.verifiedSeconds}s · 已读取 ${(100*event.downloadFraction).toFixed(1)}%`:''}`};
-    progress={...progress,...event};
+      symbol:`有效数据包 ${event.symbols}/${event.needed}`,verified:`AES-GCM 与数据摘要验证通过${verifiedSuffix ? ` · ${verifiedSuffix}` : ''}`};
+    const isPhaseReset = event.type === 'encode' && event.message || event.type === 'decode' || event.type === 'query';
+    if (isPhaseReset || (event.type !== lastPhase && !CONTINUOUS_TYPES.has(event.type))) {
+      progress = { ...event };
+      lastPhase = event.type;
+    } else {
+      progress = { ...progress, ...event };
+    }
     if(event.type==='upload' || event.type==='download')progress.transfer=event.type;
-    // Progress can arrive once per frame/packet. Throttle React notifications too,
-    // not just logs; keep phase changes, completion and errors immediate.
-    const continuous = ['encode', 'upload', 'download', 'frame', 'symbol'].includes(event.type) && !event.message;
+    // Progress can arrive once per frame/packet, often alternating download/frame/symbol.
+    // Throttle continuous notifications across all continuous types; keep phase changes, completion and errors immediate.
+    const continuous = CONTINUOUS_TYPES.has(event.type) && !event.message;
     const complete = event.total > 0 && (event.bytes >= event.total || event.frames >= event.total)
       || event.needed > 0 && event.symbols >= event.needed;
-    if (continuous && !complete && emit.type === event.type && now() - emit.last < 250) return;
-    emit.type = event.type; emit.last = now();
-    logs.push({at:now(),type:event.type,message:labels[event.type] || event.message || event.type});
-    logs=logs.slice(-140);
+    const ts = now();
+    if (continuous && !complete && ts - lastContinuousEmit < 250) return;
+    lastContinuousEmit = ts;
+    logs.push({at:ts,type:event.type,message:labels[event.type] || event.message || event.type});
+    if (logs.length > 140) logs = logs.slice(-140);
     publish();
   }
   function schedule() {
@@ -114,42 +129,76 @@ function createVideoCloudSync({ directory, api, runtime, auth, readLibrary, writ
     next=String(next || '');
     if (!/^\d{0,20}$/.test(next)) throw new Error('同步账号无效');
     if (next===scope && config) return status();
+    const gen = ++accountGeneration;
     stop(); if (running) await running.catch(()=>{});
     await saving.catch(()=>{});
-    scope=next;logs=[];progress={};preview='';decoded='';error='';config=null;paused=false;
-    try { config=next?await load(next):null; } catch(e) {error=e.message;publish();throw e;}
-    schedule();publish();return status();
-  }
-  async function configure(patch) {
-    if (!scope) throw new Error('请先登录 B 站');
-    if (!config) throw new Error(error || '云同步配置尚未加载');
-    await ensureAccount(scope);
-    if ('intervalHours' in patch && !INTERVALS.includes(Number(patch.intervalHours))) throw new Error('不支持的同步间隔');
-    if (patch.enabled===false) {stop();if(running)await running.catch(()=>{});}
-    const previous=await parse(await stringify(config));
+    if (gen !== accountGeneration) return status();
+    scope=next;logs=[];progress={};preview='';decoded='';error='';config=null;paused=false;lastContinuousEmit=0;lastPhase='';
     try {
-    if ('intervalHours' in patch) {
-      config.intervalHours=Number(patch.intervalHours);
-      if(!config.pending)config.nextRun=config.lastSync?config.lastSync+config.intervalHours*HOUR:now();
+      const loaded = next ? await load(next) : null;
+      if (gen !== accountGeneration) return status();
+      config = loaded;
+    } catch(e) {
+      if (gen !== accountGeneration) return status();
+      error=e.message;publish();throw e;
     }
-    if (typeof patch.enabled==='boolean') config.enabled=patch.enabled;
-    if (config.enabled) paused=false;
-    if (config.enabled && !config.secret) {
-      const secret=crypto.randomBytes(32);
-      config.secret=protect(secret.toString('hex'));
-      config.channel=crypto.createHash('sha256').update(secret).digest('hex').slice(0,16);
-      config.nextRun=now();
-    }
-    await save();} catch(e) {config=previous;throw e;}
     schedule();publish();return status();
   }
-  async function decodeArchive(archive,signal,gate=false) {
+  const serializeConfig = (fn) => {
+    const op = configChain.catch(() => {}).then(fn);
+    configChain = op;
+    return op;
+  };
+  function configure(patch) {
+    return serializeConfig(async () => {
+      const ownScope = scope;
+      if (!ownScope) throw new Error('请先登录 B 站');
+      if (!config) throw new Error(error || '云同步配置尚未加载');
+      await ensureAccount(ownScope);
+      if (scope !== ownScope || !config) throw new Error('同步账号已切换，请重试');
+      if ('intervalHours' in patch && !INTERVALS.includes(Number(patch.intervalHours))) throw new Error('不支持的同步间隔');
+      const wasPaused = paused;
+      if (patch.enabled===false) {stop();if(running)await running.catch(()=>{});}
+      if (scope !== ownScope || !config) throw new Error('同步账号已切换，请重试');
+      const prevFields = {
+        intervalHours: config.intervalHours, enabled: config.enabled,
+        nextRun: config.nextRun, secret: config.secret, channel: config.channel,
+      };
+      try {
+        if ('intervalHours' in patch) {
+          config.intervalHours=Number(patch.intervalHours);
+          if(!config.pending)config.nextRun=config.lastSync?config.lastSync+config.intervalHours*HOUR:now();
+        }
+        if (typeof patch.enabled==='boolean') config.enabled=patch.enabled;
+        if (config.enabled) paused=false;
+        if (config.enabled && !config.secret) {
+          const secret=crypto.randomBytes(32);
+          config.secret=protect(secret.toString('hex'));
+          config.channel=crypto.createHash('sha256').update(secret).digest('hex').slice(0,16);
+          config.nextRun=now();
+        }
+        await save(ownScope);
+      } catch(e) {
+        if (scope === ownScope && config) {
+          Object.assign(config, prevFields);
+          if (prevFields.secret === undefined) delete config.secret;
+          if (prevFields.channel === undefined) delete config.channel;
+          paused = wasPaused;
+          schedule();
+        }
+        throw e;
+      }
+      schedule();publish();return status();
+    });
+  }
+  async function decodeArchive(archive,signal,gate=false,metaOut=null) {
     await waitForForeground(signal);
     const streams=await api.streams(archive.bvid,signal,archive.meta.snapshotId);
     const options=gate?['360p','480p']:Object.keys(streams).sort((a,b)=>(streams[a].bandwidth || Infinity)-(streams[b].bandwidth || Infinity));
     if (!options.length) throw new Error('视频尚未完成转码');
-    let result, problem;
-    for (const quality of options) {
+    let result, problem, gateRawHash = '';
+    for (let qi = 0; qi < options.length; qi++) {
+      const quality = options[qi];
       const media=streams[quality];
       if (!media || gate && media.height!==Number(quality.slice(0,-1))) throw new Error('360p / 480p 转码尚未就绪');
       preview=media.url;
@@ -160,11 +209,18 @@ function createVideoCloudSync({ directory, api, runtime, auth, readLibrary, writ
         const proof=await runtime.run({operation:'decode',url:media.url,key:key().toString('hex'),snapshotId:archive.meta.snapshotId,output:out},signal,emit);
         await waitForForeground(signal);
         const raw=await parse(fs.promises?.readFile ? await fs.promises.readFile(out,'utf8') : fs.readFileSync(out,'utf8'));
+        const decodedRawHash = await hashJson(raw);
+        if (gate && gateRawHash && decodedRawHash !== gateRawHash) throw new Error('云端回读与待发布快照不同');
+        gateRawHash = decodedRawHash;
+        if (metaOut) metaOut.rawHash = decodedRawHash;
         result=await normalizeData(raw);
         config.lastRead={quality,snapshotId:archive.meta.snapshotId,receivedBytes:proof.receivedBytes,totalBytes:proof.totalBytes,seconds:proof.verifiedSeconds,symbols:proof.symbols,scannedFrames:proof.scannedFrames};
-        decoded=compute ? await compute('libraryPreview',result,{discovery:syncDiscovery})
-          : JSON.stringify(normalize(result,{discovery:syncDiscovery}),null,2).slice(0,32000);
-        publish();
+        // Avoid generating the 32 KB pretty preview twice during the 360p+480p gate.
+        if (!gate || qi === options.length - 1) {
+          decoded=compute ? await compute('libraryPreview',result,{discovery:syncDiscovery})
+            : JSON.stringify(normalize(result,{discovery:syncDiscovery}),null,2).slice(0,32000);
+          publish();
+        }
         if (!gate) break;
       } catch(e) {problem=e;if(gate)throw e;}
       finally {try{fs.unlinkSync(out);}catch{}}
@@ -175,22 +231,33 @@ function createVideoCloudSync({ directory, api, runtime, auth, readLibrary, writ
   async function checkPending(signal) {
     if (!config.pending) return true;
     const pending=config.pending;
+    let fatal = false;
     try {
       await waitForForeground(signal);
-      const current=await api.list(config.channel,key(),signal);
+      const current=(await api.list(config.channel,key(),signal)).sort((a,b)=>b.meta.sequence-a.meta.sequence);
+      if (current.length > 1) { fatal = true; throw new Error('检测到多个同步稿件，请先在创作中心确认保留哪一个；不会继续覆盖'); }
       const latest=current[0];
       if(latest && latest.meta.sequence>=pending.archive.meta.sequence && latest.meta.snapshotId!==pending.archive.meta.snapshotId && !latest.meta.parts?.some(p=>p.snapshotId===pending.archive.meta.snapshotId)) {
         config.pending=null;await save();emit({type:'conflict',message:'检测到其他设备同时更新，将合并最新版本后重试'});return true;
       }
-      const restored=await decodeArchive(pending.archive,signal,true);
-      if (await digest(restored)!==pending.hash) throw new Error('云端回读与待发布快照不同');
+      const decodeInfo = {};
+      const restored=await decodeArchive(pending.archive,signal,true,decodeInfo);
+      const restoredHash = await digest(restored);
+      // Compare both post-normalize hash and pre-normalize decoded JSON hash:
+      // daily.shown / shownSongs expire against Date.now() (7-day rolling window) while Bilibili transcodes,
+      // and app upgrades may refine normalize(), so re-normalizing the exact uploaded snapshot at a later time
+      // must not falsely fail verification when the decoded raw payload matches bit-for-bit.
+      const matched = restoredHash===pending.hash
+        || (pending.rawHash && decodeInfo.rawHash===pending.rawHash)
+        || (decodeInfo.rawHash && decodeInfo.rawHash===pending.hash);
+      if (!matched) { fatal = true; throw new Error('云端回读与待发布快照不同'); }
       if (signal.aborted) throw new Error('同步已停止');
-      config.archive=pending.archive;config.base=restored;config.baseSequence=pending.archive.meta.sequence;remember(pending.archive.meta.snapshotId,restored);
-      config.activeBvid=pending.archive.bvid;config.lastPublishedHash=pending.hash;config.lastPublishedSnapshot=pending.archive.meta.snapshotId;config.baseSnapshotId=pending.archive.meta.snapshotId;
+      config.archive=pending.archive;config.base=restored;config.baseHash=restoredHash;config.baseSequence=pending.archive.meta.sequence;remember(pending.archive.meta.snapshotId,restored);
+      config.activeBvid=pending.archive.bvid;config.lastPublishedHash=restoredHash;config.lastPublishedSnapshot=pending.archive.meta.snapshotId;config.baseSnapshotId=pending.archive.meta.snapshotId;
       config.pending=null;recordSuccess();
       await save();emit({type:'complete',message:'云端 360p / 480p 均验证通过，已保留上一快照分 P'});return true;
     } catch(e) {
-      if(signal.aborted)throw e;
+      if(signal.aborted || fatal)throw e;
       // Keep the previous verified slot; never mark an unverified candidate as synced.
       config.nextRun=now()+VERIFY_RETRY;
       error=now()-pending.createdAt>24*3600000?'候选稿件超过一天仍未验证，请到创作中心检查审核结果':'';
@@ -211,23 +278,33 @@ function createVideoCloudSync({ directory, api, runtime, auth, readLibrary, writ
     const archive=archives[0];
     if(!archive && (config.archive || config.activeBvid || config.lastPublishedSnapshot))throw new Error('暂时查不到原同步稿件，请检查审核或删除状态；不会另建稿件');
     if(archive) {
-      config.archive=archive;
       if(config.baseSequence && archive.meta.sequence<config.baseSequence)throw new Error('云端索引仍是旧版本，稍后重试');
+      config.archive=archive;
       const known=config.baseSnapshotId;
       if(known!==archive.meta.snapshotId) {
-        let remote;
+        let remote, alreadySyncedFallback = false;
         for(const part of [...(archive.meta.parts || [])].sort((a,b)=>b.sequence-a.sequence)) {
+          if(part.snapshotId===known) {
+            alreadySyncedFallback = true;
+            recordSuccess(60000);
+            await save();
+            break;
+          }
+          if(config.baseSequence && part.sequence<config.baseSequence) continue;
           try{remote=await decodeArchive({...archive,meta:{...archive.meta,...part}},signal);}
           catch(e){if(signal.aborted)throw e;emit({type:'fallback',message:'当前快照尚不可读，尝试上一分 P'});continue;}
           if(signal.aborted || scope!==ownScope)throw new Error('同步已停止');
           await waitForForeground(signal);
-          const common=archive.meta.parentSnapshotId && config.history?.[archive.meta.parentSnapshotId] || config.base || null;
+          const isNewestPart = part.snapshotId === archive.meta.snapshotId;
+          const parentId = isNewestPart ? archive.meta.parentSnapshotId : null;
+          const common = (parentId && config.history && Object.hasOwn(config.history, parentId) ? config.history[parentId] : null) || config.base || null;
           let merged;
           for(let attempt=0;;attempt++) {
             const input=await readLibrary(scope);
             const local=await normalizeData(input);
             merged=await mergeData(common,local,remote);
-            const filtered=await normalizeData(merged,{discovery:syncDiscovery}),base=await normalizeData(local,{discovery:syncDiscovery});
+            const filtered=syncDiscovery ? merged : await normalizeData(merged,{discovery:false});
+            const base=syncDiscovery ? local : await normalizeData(local,{discovery:false});
             if(signal.aborted || scope!==ownScope)throw new Error('同步已停止');
             // Desktop IPC/LAN may replace the snapshot while the worker is busy.
             if(stableLibrary && readLibrary(scope)!==input) {
@@ -237,13 +314,13 @@ function createVideoCloudSync({ directory, api, runtime, auth, readLibrary, writ
             await writeLibrary(scope,filtered,base);
             break;
           }
-          config.base=remote;config.baseSnapshotId=part.snapshotId;config.baseSequence=part.sequence;remember(part.snapshotId,remote);
+          config.base=remote;config.baseHash=await digest(remote);config.baseSnapshotId=part.snapshotId;config.baseSequence=part.sequence;remember(part.snapshotId,remote);
           config.activeBvid=archive.bvid;
-          recordSuccess(part.snapshotId===archive.meta.snapshotId ? config.intervalHours*HOUR : 60000);
+          recordSuccess(isNewestPart ? config.intervalHours*HOUR : 60000);
           await save();
           emit({type:'merge',message:`已合并 ${merged.likes.length} 首喜欢、${libraryCount(merged)} 首音乐库、${merged.playlists.length} 个歌单`});break;
         }
-        if(!remote)throw new Error('云端两个快照都无法恢复，已保留本地数据');
+        if(!remote && !alreadySyncedFallback)throw new Error('云端两个快照都无法恢复，已保留本地数据');
         if(config.baseSnapshotId!==archive.meta.snapshotId) {
           emit({type:'waiting',message:'最新分 P 仍在转码审核，本次只读取上一快照，不覆盖待审核更新'});
           return;
@@ -265,23 +342,33 @@ function createVideoCloudSync({ directory, api, runtime, auth, readLibrary, writ
     await waitForForeground(signal);
     const local=await normalizeData(await readLibrary(scope),{discovery:syncDiscovery});
     // A desktop upload must leave the mobile-only field in the shared cloud snapshot untouched.
-    const library=await normalizeData({...local,...(!syncDiscovery && config.base?.discoveryRecommendation
-      ? {discoveryRecommendation:config.base.discoveryRecommendation} : {})}),hash=await digest(library);
+    const library=(!syncDiscovery && config.base?.discoveryRecommendation)
+      ? await normalizeData({...local, discoveryRecommendation:config.base.discoveryRecommendation})
+      : local;
+    const rawHash=await hashJson(library);
+    const hash=rawHash;
     if(signal.aborted || scope!==ownScope)throw new Error('同步已停止');
-    if(!force && archive && (hash===config.lastPublishedHash && archive.meta.snapshotId===config.lastPublishedSnapshot || config.base && hash===await digest(config.base))){recordSuccess();await save();emit({type:'idle',message:'音乐库没有变化，无需上传'});return;}
+    const baseHash = config.base ? (config.baseHash || (config.baseHash = await digest(config.base))) : '';
+    if(!force && archive && (hash===config.lastPublishedHash && archive.meta.snapshotId===config.lastPublishedSnapshot || baseHash && hash===baseHash)){recordSuccess();await save();emit({type:'idle',message:'音乐库没有变化，无需上传'});return;}
     if(!archive && config.imported)throw new Error('等待原设备创建同步稿件；导入密钥的设备不会另建稿件');
     const slot=archive?.meta.slot==='A'?'B':'A';
     const folder=path.join(directory,scope,'snapshots',crypto.randomUUID());
     const parents=archive?[archive.meta.snapshotId]:[];
     emit({type:'encode',message:'正在生成加密快照'});
     await waitForForeground(signal);
-    const encoded=await runtime.run({operation:'encode',library,key:secret.toString('hex'),folder,device:config.device,parents},signal,emit);
-    const meta={version:2,channel:config.channel,device:config.device,slot,sequence:(archive?.meta.sequence || 0)+1,snapshotId:encoded.snapshotId,parentSnapshotId:archive?.meta.snapshotId || null};
-    if(signal.aborted)throw new Error('同步已停止');
-    await waitForForeground(signal);
-    const submitted=await api.submit({file:path.join(folder,'video.mp4'),meta,key:secret,existing:archive,signal,emit});
+    let submitted, meta;
+    try {
+      const encoded=await runtime.run({operation:'encode',library,key:secret.toString('hex'),folder,device:config.device,parents},signal,emit);
+      meta={version:2,channel:config.channel,device:config.device,slot,sequence:(archive?.meta.sequence || 0)+1,snapshotId:encoded.snapshotId,parentSnapshotId:archive?.meta.snapshotId || null};
+      if(signal.aborted)throw new Error('同步已停止');
+      await waitForForeground(signal);
+      submitted=await api.submit({file:path.join(folder,'video.mp4'),meta,key:secret,existing:archive,signal,emit});
+    } catch (err) {
+      try { fs.rmSync(folder, { recursive: true, force: true }); } catch {}
+      throw err;
+    }
     // Persist submission before polling; restart resumes verification, never resubmits it.
-    config.sequence=meta.sequence;config.pending={archive:submitted,hash,folder,createdAt:now()};config.nextRun=config.pending.createdAt+VERIFY_RETRY;await save();
+    config.sequence=meta.sequence;config.pending={archive:submitted,hash,rawHash,folder,createdAt:now()};config.nextRun=config.pending.createdAt+VERIFY_RETRY;await save();
     emit({type:'submitted',message:`稿件已提交 ${submitted.bvid}，等待转码与回读验证`});
     await checkPending(signal);
   }
@@ -291,9 +378,9 @@ function createVideoCloudSync({ directory, api, runtime, auth, readLibrary, writ
     clearTimeout(timer);
     paused=false;
     controller=new AbortController();const signal=controller.signal,ownScope=scope;
-    error='';progress={};decoded='';
+    error='';progress={};decoded='';lastContinuousEmit=0;lastPhase='';
     running=Promise.resolve().then(async()=>{await waitForForeground(signal);if(signal.aborted || scope!==ownScope)throw new Error('同步已取消');return work(readOnly,signal,ownScope,force);}).catch(async e=>{
-      if(!signal.aborted){error=e.message;if(config){config.nextRun=now()+15*60000;await save();}emit({type:'error',message:error});}
+      if(!signal.aborted){error=e.message;if(config && scope===ownScope){config.nextRun=now()+15*60000;await save(ownScope).catch(()=>{});}emit({type:'error',message:error});}
       throw e;
     }).finally(()=>{trimVideoCache();running=null;controller=null;publish();schedule();});
     publish();return running;
@@ -308,31 +395,41 @@ function createVideoCloudSync({ directory, api, runtime, auth, readLibrary, writ
   async function exchangeLanRecovery(value, expected, isActive=()=>true) {
     if(!lanKeyStatus(expected) || !isActive())throw new Error('云同步账号尚未就绪');
     await ensureAccount(expected);
-    // Recheck after authentication: logout, LAN opt-out and a concurrent import must win.
-    if(!lanKeyStatus(expected) || !isActive())throw new Error('局域网密钥同步已取消');
-    if(value!==null) {
-      if(value?.version!==2 || String(value.account)!==expected || !/^[a-f0-9]{64}$/.test(value.key || ''))throw new Error('恢复密钥无效或属于其他账号');
-      const channel=crypto.createHash('sha256').update(Buffer.from(value.key,'hex')).digest('hex').slice(0,16);
-      if(channel!==value.channel)throw new Error('恢复密钥校验失败');
-      if(config.secret && key().toString('hex')!==value.key)return {conflict:true,recovery:null};
-      if(!config.secret) {
-        const before=config;
-        config={...config,secret:protect(value.key),channel,imported:true,nextRun:now(),
-          activeBvid:/^BV\w+$/.test(value.bvid || '')?value.bvid:(config.activeBvid || '')};
-        try{await save();}catch(e){config=before;throw e;}
-        error='';emit({type:'key',message:'已从同账号局域网设备同步云同步密钥'});schedule();
+    return serializeConfig(async () => {
+      // Recheck after authentication: logout, LAN opt-out and a concurrent import must win.
+      if(!lanKeyStatus(expected) || !isActive())throw new Error('局域网密钥同步已取消');
+      if(value!==null) {
+        if(value?.version!==2 || String(value.account)!==expected || !/^[a-f0-9]{64}$/.test(value.key || ''))throw new Error('恢复密钥无效或属于其他账号');
+        const channel=crypto.createHash('sha256').update(Buffer.from(value.key,'hex')).digest('hex').slice(0,16);
+        if(channel!==value.channel)throw new Error('恢复密钥校验失败');
+        if(config.secret && key().toString('hex')!==value.key)return {conflict:true,recovery:null};
+        if(!config.secret) {
+          const before=config;
+          config={...config,secret:protect(value.key),channel,imported:true,nextRun:now(),
+            activeBvid:/^BV\w+$/.test(value.bvid || '')?value.bvid:(config.activeBvid || '')};
+          try{await save(expected);}catch(e){if(scope===expected)config=before;throw e;}
+          error='';emit({type:'key',message:'已从同账号局域网设备同步云同步密钥'});schedule();
+        }
       }
-    }
-    return {conflict:false,recovery:config.secret?exportRecovery():null};
+      return {conflict:false,recovery:config.secret?exportRecovery():null};
+    });
   }
-  async function importRecovery(value) {
-    if(!scope || value?.version!==2 || String(value.account)!==scope || !/^[a-f0-9]{64}$/.test(value.key || ''))throw new Error('恢复文件无效或属于其他账号');
-    await ensureAccount(scope);stop();if(running)await running.catch(()=>{});
-    const channel=crypto.createHash('sha256').update(Buffer.from(value.key,'hex')).digest('hex').slice(0,16);
-    if(channel!==value.channel)throw new Error('恢复文件校验失败');
-    config={enabled:false,intervalHours:config?.intervalHours || 3,device:crypto.randomUUID(),heads:{},slots:{},sequence:0,lastSync:0,nextRun:now(),secret:protect(value.key),channel,imported:true,
-      activeBvid:/^BV\w+$/.test(value.bvid || '')?value.bvid:''};
-    await save();decoded='';preview='';error='';publish();return status();
+  function importRecovery(value) {
+    return serializeConfig(async () => {
+      const ownScope = scope;
+      if(!ownScope || value?.version!==2 || String(value.account)!==ownScope || !/^[a-f0-9]{64}$/.test(value.key || ''))throw new Error('恢复文件无效或属于其他账号');
+      await ensureAccount(ownScope);
+      if (scope !== ownScope) throw new Error('同步账号已切换，请重试');
+      stop();if(running)await running.catch(()=>{});
+      if (scope !== ownScope) throw new Error('同步账号已切换，请重试');
+      const channel=crypto.createHash('sha256').update(Buffer.from(value.key,'hex')).digest('hex').slice(0,16);
+      if(channel!==value.channel)throw new Error('恢复文件校验失败');
+      const before = config;
+      config={enabled:false,intervalHours:config?.intervalHours || 3,device:crypto.randomUUID(),heads:{},slots:{},sequence:0,lastSync:0,nextRun:now(),secret:protect(value.key),channel,imported:true,
+        activeBvid:/^BV\w+$/.test(value.bvid || '')?value.bvid:''};
+      try { await save(ownScope); } catch (e) { if (scope === ownScope) config = before; throw e; }
+      decoded='';preview='';error='';publish();return status();
+    });
   }
   return {status,setAccount,configure,run,stop,resume,loadPreview,exportRecovery,importRecovery,lanKeyStatus,exchangeLanRecovery};
 }

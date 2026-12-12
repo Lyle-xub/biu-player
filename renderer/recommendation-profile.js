@@ -10,56 +10,143 @@
   const MUSIC = new Set([3, 28, 29, 30, 31, 59, 130, 193, 194, 243, 244, 265, 267]);
   const DAILY_MIN_TRACKS = 15;
   const DAILY_MAX_ROUNDS = 10;
-  const clean = (value) => String(value || '').normalize('NFKC').replace(/<[^>]*>/g, '').trim().slice(0, 40);
+  const NEEDS_NFKC_OR_HTML = /[^\x20-\x7e\u4e00-\u9fff]|</;
+  const clean = (value) => {
+    const s = typeof value === 'string' ? value : String(value || '');
+    if (!s) return '';
+    if (!NEEDS_NFKC_OR_HTML.test(s)) return s.trim().slice(0, 40);
+    return s.normalize('NFKC').replace(/<[^>]*>/g, '').trim().slice(0, 40);
+  };
   const keyOf = (value) => clean(value).toLowerCase();
+  const finiteNonNeg = (value, fallback = 0) => { const n = Number(value); return Number.isFinite(n) && n >= 0 ? n : fallback; };
   function tags(value) {
-    const seen = new Set();
-    return (Array.isArray(value) ? value : []).flatMap((item) => {
+    if (!Array.isArray(value) || !value.length) return [];
+    const seen = new Set(), out = [];
+    for (let i = 0; i < value.length && out.length < 30; i++) {
+      const item = value[i];
       const name = clean(typeof item === 'string' ? item : item?.name || item?.tag_name);
-      const key = keyOf(name);
-      if (!key || seen.has(key)) return [];
+      if (!name) continue;
+      const key = name.toLowerCase();
+      if (seen.has(key)) continue;
       seen.add(key);
-      return [{ name, weight: Math.round(Math.max(1, Math.min(100, Number(item?.weight) || 50))) }];
-    }).slice(0, 30);
+      const w = Number(item?.weight);
+      out.push({ name, weight: Math.round(Math.max(1, Math.min(100, Number.isFinite(w) && w ? w : 50))) });
+    }
+    return out;
+  }
+  function cleanTagNames(value) {
+    if (!Array.isArray(value) || !value.length) return [];
+    const seen = new Set(), out = [];
+    for (let i = 0; i < value.length && out.length < 30; i++) {
+      const item = value[i];
+      const name = clean(typeof item === 'string' ? item : item?.name || item?.tag_name);
+      if (!name) continue;
+      const key = name.toLowerCase();
+      if (seen.has(key)) continue;
+      seen.add(key);
+      out.push(name);
+    }
+    return out.sort();
+  }
+  function sameStringArray(a, b) {
+    if (a === b) return true;
+    if (!a || !b || a.length !== b.length) return false;
+    for (let i = 0; i < a.length; i++) if (a[i] !== b[i]) return false;
+    return true;
+  }
+  function sameTagObjects(a, b) {
+    if (a === b) return true;
+    if (!a || !b || a.length !== b.length) return false;
+    for (let i = 0; i < a.length; i++) if (a[i].name !== b[i].name || a[i].weight !== b[i].weight) return false;
+    return true;
   }
   const SOURCE_WEIGHT = { likes: 1, playlists: 0.65, listens: 0.4, feed: 0 };
+  const SOURCE_KEYS = Object.keys(SOURCE_WEIGHT);
+  function combineEvidenceItem(old, next) {
+    const labels = old.tags && next.tags
+      ? (sameStringArray(old.tags, next.tags) || JSON.stringify(old.tags) < JSON.stringify(next.tags) ? old.tags : next.tags)
+      : old.tags || next.tags;
+    const retryAt = labels ? 0 : Math.max(old.retryAt || 0, next.retryAt || 0);
+    const title = old.title && next.title ? (old.title < next.title ? old.title : next.title) : (old.title || next.title || '');
+    const desc = old.desc && next.desc ? (old.desc < next.desc ? old.desc : next.desc) : (old.desc || next.desc || '');
+    return {
+      bvid: next.bvid, title, desc,
+      source: SOURCE_WEIGHT[old.source] >= SOURCE_WEIGHT[next.source] ? old.source : next.source,
+      owner: old.owner === old.bvid ? next.owner : next.owner === next.bvid ? old.owner : old.owner < next.owner ? old.owner : next.owner,
+      at: Math.min(old.at, next.at),
+      ...(labels ? { tags: labels } : retryAt > 0 ? { retryAt } : {}),
+    };
+  }
   function mergeEvidence(...lists) {
     const byVideo = new Map();
-    for (const item of lists.flat()) {
-      if (!item || typeof item.bvid !== 'string' || !item.bvid || item.bvid.length > 40
-        || !Object.hasOwn(SOURCE_WEIGHT, item.source)) continue;
-      const next = { bvid: item.bvid, source: item.source, owner: clean(item.owner || item.bvid),
-        title: String(item.title || '').slice(0, 500), desc: String(item.desc || '').slice(0, 1500),
-        at: Math.max(0, Number(item.at) || 0),
-        ...(Array.isArray(item.tags) ? { tags: tags(item.tags).map((t) => t.name).sort() }
-          : item.retryAt ? { retryAt: Math.max(0, Number(item.retryAt) || 0) } : {}) };
-      const old = byVideo.get(next.bvid);
-      if (!old) { byVideo.set(next.bvid, next); continue; }
-      const labels = old.tags && next.tags
-        ? (JSON.stringify(old.tags) < JSON.stringify(next.tags) ? old.tags : next.tags) : old.tags || next.tags;
-      byVideo.set(next.bvid, { bvid: next.bvid,
-        title: [old.title, next.title].filter(Boolean).sort()[0] || '', desc: [old.desc, next.desc].filter(Boolean).sort()[0] || '',
-        source: SOURCE_WEIGHT[old.source] >= SOURCE_WEIGHT[next.source] ? old.source : next.source,
-        owner: old.owner === old.bvid ? next.owner : next.owner === next.bvid ? old.owner : old.owner < next.owner ? old.owner : next.owner,
-        at: Math.min(old.at, next.at),
-        ...(labels ? { tags: labels } : { retryAt: Math.max(old.retryAt || 0, next.retryAt || 0) }) });
+    for (let li = 0; li < lists.length; li++) {
+      const list = lists[li];
+      if (!Array.isArray(list)) continue;
+      for (let i = 0; i < list.length; i++) {
+        const item = list[i];
+        if (!item || typeof item.bvid !== 'string' || !item.bvid || item.bvid.length > 40
+          || !Object.hasOwn(SOURCE_WEIGHT, item.source)) continue;
+        const retryAt = !Array.isArray(item.tags) ? finiteNonNeg(item.retryAt) : 0;
+        const next = {
+          bvid: item.bvid, source: item.source, owner: clean(item.owner || item.bvid),
+          title: String(item.title || '').slice(0, 500), desc: String(item.desc || '').slice(0, 1500),
+          at: finiteNonNeg(item.at),
+          ...(Array.isArray(item.tags) ? { tags: cleanTagNames(item.tags) } : retryAt > 0 ? { retryAt } : {}),
+        };
+        const old = byVideo.get(next.bvid);
+        byVideo.set(next.bvid, old ? combineEvidenceItem(old, next) : next);
+      }
     }
     return [...byVideo.values()].sort((a, b) => a.at - b.at || compareText(a.bvid, b.bvid));
   }
+  function mergeEvidenceNormalized(left, right) {
+    if (!left?.length && !right?.length) return [];
+    const byVideo = new Map();
+    if (left) for (let i = 0; i < left.length; i++) byVideo.set(left[i].bvid, left[i]);
+    if (right) {
+      for (let i = 0; i < right.length; i++) {
+        const next = right[i], old = byVideo.get(next.bvid);
+        byVideo.set(next.bvid, old ? (old === next ? old : combineEvidenceItem(old, next)) : next);
+      }
+    }
+    return [...byVideo.values()].sort((a, b) => a.at - b.at || compareText(a.bvid, b.bvid));
+  }
+  function summarizeEvidence(evidence) {
+    let pending = 0;
+    const sources = { likes: 0, playlists: 0, listens: 0, feed: 0 };
+    for (let i = 0; i < evidence.length; i++) {
+      const v = evidence[i];
+      if (Array.isArray(v.tags)) sources[v.source] = (sources[v.source] || 0) + 1;
+      else pending++;
+    }
+    return { samples: evidence.length - pending, pending, sources };
+  }
   function accumulated(evidence, previous = {}) {
-    const successful = evidence.filter((v) => Array.isArray(v.tags));
-    const latest = evidence.reduce((max, v) => Math.max(max, v.at), 0);
+    const successful = [];
+    let latest = 0;
+    for (let i = 0; i < evidence.length; i++) {
+      const v = evidence[i];
+      if (v.at > latest) latest = v.at;
+      if (Array.isArray(v.tags)) successful.push(v);
+    }
+    const { samples, pending, sources } = summarizeEvidence(evidence);
     return { ...previous, id: 'auto', name: '近期画像', evidence,
       tags: successful.length ? infer(successful.map((v) => ({
         track: { bvid: v.bvid, mid: v.owner }, tags: v.tags, index: 0,
         // Old interests retain a baseline; new observations gently steer the cumulative profile.
         weight: SOURCE_WEIGHT[v.source] * Math.max(0.25, Math.pow(0.5, (latest - v.at) / (90 * 86400000))),
       }))) : (previous.tags || []),
-      samples: successful.length, pending: evidence.length - successful.length,
-      sources: Object.fromEntries(Object.keys(SOURCE_WEIGHT).map((source) => [source, successful.filter((v) => v.source === source).length])),
+      samples, pending, sources,
     };
   }
-  function normalize(value, learn = true) {
+  function filterAutoTags(list, daily) {
+    const ignored = new Set(D.activeRules(daily.ignored).map((v) => keyOf(D.canonical(v))));
+    return list.filter((v) => {
+      const cat = D.category(v.name);
+      return cat !== 'noise' && cat !== 'format' && !ignored.has(keyOf(D.canonical(v.name)));
+    });
+  }
+  function normalizeCore(value, learn = true, preNormalizedDaily = null) {
     const profiles = [], ids = new Set(['auto']);
     for (const p of Array.isArray(value?.profiles) ? value.profiles.slice(0, 20) : []) {
       const id = clean(p?.id), name = clean(p?.name);
@@ -67,23 +154,24 @@
       ids.add(id); profiles.push({ id, name, tags: tags(p.tags) });
     }
     const auto = { id: 'auto', name: '近期画像', tags: tags(value?.auto?.tags),
-      updatedAt: Number(value?.auto?.updatedAt) || 0, fingerprint: String(value?.auto?.fingerprint || '').slice(0, 2000),
-      samples: Math.max(0, Number(value?.auto?.samples) || 0), failures: Math.max(0, Number(value?.auto?.failures) || 0),
-      sources: Object.fromEntries(['likes', 'playlists', 'feed'].map((key) => [key,
-        Math.max(0, Math.floor(Number(value?.auto?.sources?.[key]) || 0))])) };
+      updatedAt: finiteNonNeg(value?.auto?.updatedAt), fingerprint: String(value?.auto?.fingerprint || '').slice(0, 2000),
+      samples: finiteNonNeg(value?.auto?.samples), failures: finiteNonNeg(value?.auto?.failures),
+      sources: Object.fromEntries(SOURCE_KEYS.map((key) => [key,
+        Math.floor(finiteNonNeg(value?.auto?.sources?.[key]))])) };
     if (Array.isArray(value?.auto?.evidence)) {
       auto.evidence = mergeEvidence(value.auto.evidence);
-      auto.pending = auto.evidence.filter((v) => !Array.isArray(v.tags)).length;
-      auto.samples = auto.evidence.length - auto.pending;
-      auto.sources = Object.fromEntries(Object.keys(SOURCE_WEIGHT).map((source) =>
-        [source, auto.evidence.filter((v) => v.source === source && Array.isArray(v.tags)).length]));
+      const summary = summarizeEvidence(auto.evidence);
+      auto.pending = summary.pending;
+      auto.samples = summary.samples;
+      auto.sources = summary.sources;
     }
-    const daily = D.normalize(value?.daily);
+    const daily = preNormalizedDaily || D.normalize(value?.daily);
     if (!ids.has(daily.profileId)) daily.profileId = 'auto';
     if (auto.evidence && learn) auto.tags = D.taste(auto.evidence, daily).tags;
-    else auto.tags = auto.tags.filter((v) => !['noise', 'format'].includes(D.category(v.name)) && !D.activeRules(daily.ignored).includes(v.name));
+    else auto.tags = filterAutoTags(auto.tags, daily);
     return { version: 1, enabled: value?.enabled !== false, activeId: ids.has(value?.activeId) ? value.activeId : 'auto', auto, profiles, daily };
   }
+  const normalize = (value, learn = true) => normalizeCore(value, learn, null);
   const activeProfile = (state) => state.profiles.find((p) => p.id === state.activeId) || state.auto;
   const isStrict = (state) => !!state?.enabled && state.activeId !== 'auto'
     && !!state.profiles?.some((p) => p.id === state.activeId);
@@ -112,37 +200,63 @@
           || v.tags.some((name) => typeof name !== 'string' || !name || name.length > 40)))))) {
       throw new Error('画像累计分析记录无效');
     }
-    D.validate(value.daily);
-    return normalize(value, false);
+    const daily = D.validate(value.daily);
+    return normalizeCore(value, false, daily);
   }
-  function reconcile(base, local, remote) {
-    local = syncState(local); remote = syncState(remote); base = syncState(base);
+  function reconcileNormalized(base, local, remote) {
     if (!local || !remote) return local || remote;
-    const same = (a, b) => JSON.stringify(a) === JSON.stringify(b);
     const before = new Map((base?.profiles || []).map((p) => [p.id, p]));
     const left = new Map(local.profiles.map((p) => [p.id, p]));
     const right = new Map(remote.profiles.map((p) => [p.id, p]));
-    const profiles = [...new Set([...left.keys(), ...right.keys()])].flatMap((id) => {
-      if (before.has(id) && (!left.has(id) || !right.has(id))) return [];
+    const seenIds = new Set();
+    const profiles = [];
+    const visitId = (id) => {
+      if (seenIds.has(id)) return;
+      seenIds.add(id);
+      if (before.has(id) && (!left.has(id) || !right.has(id))) return;
       const l = left.get(id), r = right.get(id), b = before.get(id);
-      if (!l || !r) return [l || r];
-      if (!b) return [l];
-      return [{ id, name: same(b.name, r.name) ? l.name : r.name,
-        tags: same(b.tags, r.tags) ? l.tags : r.tags }];
-    });
+      if (!l || !r) { profiles.push(l || r); return; }
+      if (!b) { profiles.push(l); return; }
+      profiles.push({
+        id,
+        name: b.name === r.name ? l.name : r.name,
+        tags: sameTagObjects(b.tags, r.tags) ? l.tags : r.tags,
+      });
+    };
+    for (const id of left.keys()) visitId(id);
+    for (const id of right.keys()) visitId(id);
     if (profiles.length > 20) throw new Error('合并后超过 20 份推荐画像，请先删除不需要的画像');
+    const ids = new Set(['auto']);
+    for (let i = 0; i < profiles.length; i++) ids.add(profiles[i].id);
     const initial = local.profiles.length || local.auto.updatedAt || !local.enabled ? local : remote;
     const remoteNewer = remote.auto.updatedAt > local.auto.updatedAt || (remote.auto.updatedAt === local.auto.updatedAt
+      && !sameTagObjects(remote.auto.tags, local.auto.tags)
       && JSON.stringify(remote.auto.tags) > JSON.stringify(local.auto.tags));
-    const result = { ...initial, profiles, auto: remoteNewer ? remote.auto : local.auto };
+    const chosenAuto = remoteNewer ? remote.auto : local.auto;
+    const daily = D.mergeNormalized ? D.mergeNormalized(local.daily, remote.daily) : D.merge(local.daily, remote.daily);
+    if (!ids.has(daily.profileId)) daily.profileId = 'auto';
+    const auto = {
+      id: 'auto', name: '近期画像',
+      tags: filterAutoTags(chosenAuto.tags, daily),
+      updatedAt: chosenAuto.updatedAt,
+      fingerprint: chosenAuto.fingerprint,
+      samples: chosenAuto.samples,
+      failures: chosenAuto.failures,
+      sources: chosenAuto.sources,
+    };
     if (local.auto.evidence || remote.auto.evidence) {
-      result.auto = { ...result.auto, evidence: mergeEvidence(local.auto.evidence || [], remote.auto.evidence || []) };
+      auto.evidence = mergeEvidenceNormalized(local.auto.evidence, remote.auto.evidence);
+      const summary = summarizeEvidence(auto.evidence);
+      auto.pending = summary.pending;
+      auto.samples = summary.samples;
+      auto.sources = summary.sources;
     }
-    for (const field of ['enabled', 'activeId']) {
-      if (base) result[field] = same(base[field], remote[field]) ? local[field] : remote[field];
-    }
-    result.daily = D.merge(local.daily, remote.daily);
-    return normalize(result, false);
+    const enabled = base ? (base.enabled === remote.enabled ? local.enabled : remote.enabled) : initial.enabled;
+    const rawActiveId = base ? (base.activeId === remote.activeId ? local.activeId : remote.activeId) : initial.activeId;
+    return { version: 1, enabled, activeId: ids.has(rawActiveId) ? rawActiveId : 'auto', auto, profiles, daily };
+  }
+  function reconcile(base, local, remote) {
+    return reconcileNormalized(syncState(base), syncState(local), syncState(remote));
   }
   function recentLikes(likes) {
     const seen = new Set();
@@ -170,15 +284,17 @@
     const owners = new Map(), weights = new Map();
     samples.forEach(({ track }) => { const id = track.mid || track.up || track.bvid; owners.set(id, (owners.get(id) || 0) + 1); });
     samples.forEach(({ track, tags: sourceTags, index, weight = 1 }) => {
+      if (!(weight > 0)) return;
       const valid = D.semantic({ ...track, tags: sourceTags });
       const contribution = weight * Math.pow(0.5, index / 8) / Math.sqrt(Math.max(1, valid.length))
         / Math.sqrt(owners.get(track.mid || track.up || track.bvid));
+      if (!(contribution > 0)) return;
       valid.forEach(({ name }) => {
         const key = keyOf(name), previous = weights.get(key) || { name, weight: 0 };
         weights.set(key, { name: previous.name, weight: previous.weight + contribution });
       });
     });
-    const ranked = [...weights.values()].map((tag) => ({ ...tag, weight: Math.log1p(tag.weight) }))
+    const ranked = [...weights.values()].filter((tag) => tag.weight > 0).map((tag) => ({ ...tag, weight: Math.log1p(tag.weight) }))
       .sort((a, b) => b.weight - a.weight).slice(0, 20);
     const max = ranked[0]?.weight || 1;
     return ranked.map((tag) => ({ ...tag, weight: Math.max(1, Math.round(tag.weight / max * 100)) }));
@@ -250,7 +366,9 @@
     const list = tags(profile?.tags).sort((a, b) => b.weight - a.weight).slice(0, 12);
     if (!list.length) return [];
     const counts = list.map(() => 0), selected = [];
-    const batch = batchSize || Math.min(3, list.length), offset = Math.max(0, Math.min(1000, Math.floor(page))) * batch;
+    const batch = batchSize || Math.min(3, list.length);
+    const pageNum = Math.floor(Number(page) || 0);
+    const offset = Math.max(0, Math.min(1000, Number.isFinite(pageNum) ? pageNum : 0)) * batch;
     for (let i = 0; i < offset + batch; i++) {
       let best = 0;
       for (let j = 1; j < list.length; j++) if (list[j].weight / (counts[j] + 1) > list[best].weight / (counts[best] + 1)) best = j;
@@ -259,42 +377,67 @@
     }
     return selected;
   }
-  const interestKey = (name) => ['cos', 'cosplay', 'coser', 'cos正片', 'cosplay正片'].includes(keyOf(name)) ? 'cosplay' : keyOf(name);
-  function titleMatches(title, name) {
-    const word = keyOf(name);
-    const escaped = word.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-    if (interestKey(name) === 'cosplay') return /(^|[^a-z0-9])cos(?:play|er)?($|[^a-z0-9])/i.test(title);
-    return /^[a-z0-9]/i.test(word) || /[a-z0-9]$/i.test(word)
-      ? new RegExp(`(^|[^a-z0-9])${escaped}($|[^a-z0-9])`, 'i').test(title) : title.includes(word);
+  const COSPLAY_KEYS = new Set(['cos', 'cosplay', 'coser', 'cos正片', 'cosplay正片']);
+  const HOSIERY_TYPES = ['黑丝', '白丝', '肉丝', '连裤袜', '长筒袜'];
+  const COSPLAY_TITLE_RE = /(^|[^a-z0-9])cos(?:play|er)?($|[^a-z0-9])/i;
+  const interestKey = (name) => { const k = keyOf(name); return COSPLAY_KEYS.has(k) ? 'cosplay' : k; };
+  function compileInterest(tag) {
+    const word = keyOf(tag.name);
+    const ik = COSPLAY_KEYS.has(word) ? 'cosplay' : word;
+    let titleRe = null;
+    if (ik === 'cosplay') titleRe = COSPLAY_TITLE_RE;
+    else if (/^[a-z0-9]/i.test(word) || /[a-z0-9]$/i.test(word)) {
+      const escaped = word.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+      titleRe = new RegExp(`(^|[^a-z0-9])${escaped}($|[^a-z0-9])`, 'i');
+    }
+    return { tag, word, ik, isHosiery: word === '丝袜', titleRe };
   }
   function rank(candidates, profile, excluded = [], limit = 18, { tagsOnly = false } = {}) {
-    const seen = new Set(excluded), selected = [], owners = new Map(), interests = tags(profile?.tags);
-    const pool = candidates.filter((track) => {
-      if (!track.bvid || seen.has(track.bvid)) return false;
-      seen.add(track.bvid); return true;
-    }).map((track) => {
-      const names = new Set(tags(track.tags).map((tag) => interestKey(tag.name)));
-      const title = String(track.title || '').normalize('NFKC').toLowerCase();
-      const matches = interests.filter((tag) => names.has(interestKey(tag.name))
+    const seen = new Set(excluded), selected = [], owners = new Map();
+    const compiled = tags(profile?.tags).map(compileInterest);
+    if (!compiled.length || !limit) return selected;
+    const pool = [];
+    for (let i = 0; i < candidates.length; i++) {
+      const track = candidates[i];
+      if (!track?.bvid || seen.has(track.bvid)) continue;
+      seen.add(track.bvid);
+      const trackTags = tags(track.tags);
+      const names = new Set();
+      for (let j = 0; j < trackTags.length; j++) names.add(interestKey(trackTags[j].name));
+      const title = tagsOnly ? '' : String(track.title || '').normalize('NFKC').toLowerCase();
+      const matches = [];
+      let score = 0;
+      for (let j = 0; j < compiled.length; j++) {
+        const c = compiled[j];
+        let matched = names.has(c.ik);
         // A broad hosiery interest includes its specific types, not vice versa.
-        || (keyOf(tag.name) === '丝袜' && ['黑丝', '白丝', '肉丝', '连裤袜', '长筒袜'].some((name) => names.has(name)))
-        || (!tagsOnly && titleMatches(title, tag.name)));
-      const score = matches.reduce((sum, tag) => sum + tag.weight, 0);
-      return { track, score, matches };
-    }).filter((item) => item.score > 0);
+        if (!matched && c.isHosiery) {
+          for (let h = 0; h < HOSIERY_TYPES.length; h++) if (names.has(HOSIERY_TYPES[h])) { matched = true; break; }
+        }
+        if (!matched && !tagsOnly) {
+          matched = c.titleRe ? c.titleRe.test(title) : title.includes(c.word);
+        }
+        if (matched) { matches.push(c.tag); score += c.tag.weight; }
+      }
+      if (score > 0) pool.push({ track, score, matches, owner: track.mid || track.up || '' });
+    }
     while (pool.length && selected.length < limit) {
-      pool.sort((a, b) => b.score / (1 + (owners.get(b.track.mid || b.track.up) || 0) * 0.7)
-        - a.score / (1 + (owners.get(a.track.mid || a.track.up) || 0) * 0.7));
-      const { track, matches } = pool.shift();
-      const owner = track.mid || track.up;
-      owners.set(owner, (owners.get(owner) || 0) + 1);
+      let bestIdx = 0, bestVal = -Infinity;
+      for (let i = 0; i < pool.length; i++) {
+        const item = pool[i];
+        const penalty = item.owner ? (owners.get(item.owner) || 0) * 0.7 : 0;
+        const val = item.score / (1 + penalty);
+        if (val > bestVal) { bestVal = val; bestIdx = i; }
+      }
+      const { track, matches, owner } = pool.splice(bestIdx, 1)[0];
+      if (owner) owners.set(owner, (owners.get(owner) || 0) + 1);
       selected.push({ ...track, recommendationReason: `画像 · ${matches.slice(0, 2).map((tag) => tag.name).join(' / ')}` });
     }
     return selected;
   }
   async function recommend(profile, { get, page = 0, mode = 'music', exclude = [], strict = false, onBatch, daily = false }) {
     // Stream three distinct comprehensive-search pages per round.
-    const dailyPage = Math.max(0, Math.floor(page));
+    const dailyPage = Math.max(0, Math.floor(Number(page) || 0));
     const searches = daily ? [0, 1, 2].map((offset) => ({ name: '日推', page: dailyPage * 3 + offset + 1, order: 'totalrank' }))
       : queries(profile, page, strict ? 3 : undefined);
     const seen = new Set(exclude), result = [], candidates = [];
@@ -305,18 +448,19 @@
         // two extra endpoints per result caused hundreds of requests and HTTP 412.
         let detail = { ...v, aid: v.aid || v.id, tid: Number(v.typeid || v.tid),
           duration: typeof v.duration === 'number' ? v.duration
-            : String(v.duration || '').split(':').reduce((seconds, part) => seconds * 60 + Number(part), 0) };
+            : String(v.duration || '').split(':').reduce((seconds, part) => seconds * 60 + (Number(part) || 0), 0) };
         if (!v.title || v.duration == null || (mode === 'music' && !detail.tid)) {
           detail = await request(get, 'https://api.bilibili.com/x/web-interface/view?bvid=' + encodeURIComponent(v.bvid));
         }
         if (!detail || (mode === 'music' && !MUSIC.has(Number(detail.tid)))) return null;
+        const cleanTitle = String(detail.title || '').replace(/<[^>]*>/g, '').slice(0, 500);
         let labels = tags(typeof v.tag === 'string' ? v.tag.split(',') : v.tags);
-        if (v.tag == null && v.tags == null && !rank([{ ...detail, bvid: v.bvid }], profile).length) {
+        if (v.tag == null && v.tags == null && !rank([{ ...detail, title: cleanTitle, bvid: v.bvid }], profile).length) {
           labels = await videoTags(get, v.bvid);
         }
-        return { bvid: v.bvid, aid: detail.aid, cid: detail.cid, title: String(detail.title || '').replace(/<[^>]*>/g, '').slice(0, 500),
+        return { bvid: v.bvid, aid: detail.aid, cid: detail.cid, title: cleanTitle,
           up: detail.owner?.name || v.author || '', mid: detail.owner?.mid || v.mid,
-          pic: String(detail.pic || v.pic || '').replace(/^\/\//, 'https://').replace(/^http:/, 'https:'),
+          pic: String(detail.pic || v.pic || '').replace(/^\/\//, 'https://').replace(/^http:/i, 'https:'),
           duration: Number(detail.duration) || 0, tags: labels, tid: detail.tid, desc: detail.desc || v.description || '' };
       } catch (error) { failure = error; return null; }
     };
@@ -381,14 +525,14 @@
   }
   function createManager({ read, write, get, getLikes, getPlaylists = () => [], compute, beginDaily = () => () => {} }) {
     let snapshot = { ...normalize(null), ready: false, busy: false, error: '', revision: 0 };
-    let initial, building, dailyBuilding, dailyEpoch = 0, writes = Promise.resolve(), edits = Promise.resolve();
+    let initial, building, dailyJob = null, dailyEpoch = 0, writes = Promise.resolve(), edits = Promise.resolve();
     let refreshTimer, disposed = false, syncValue;
     let observed = [], observing = false;
     const scheduleLearning = () => {
       if (disposed || refreshTimer) return;
       refreshTimer = setTimeout(() => {
         refreshTimer = null;
-        if (dailyBuilding) scheduleLearning();
+        if (dailyJob) scheduleLearning();
         else refresh().catch(() => {}).finally(scheduleLearning);
       }, 15 * 60 * 1000);
       refreshTimer.unref?.();
@@ -440,7 +584,10 @@
           || SOURCE_WEIGHT[s.source] > SOURCE_WEIGHT[known.get(s.track.bvid).source]);
         if (!force && !changed && snapshot.auto.evidence
           && !snapshot.auto.evidence.some((v) => !v.tags && (!v.retryAt || v.retryAt <= Date.now()))) {
-          await commit(current => normalizeAsync(current, true), false, true);
+          await commit(async (current) => {
+            const learned = await normalizeAsync(current, true);
+            return sameTagObjects(learned.auto.tags, current.auto.tags) ? null : learned;
+          }, false, true);
           return;
         }
         emit({ busy: true, error: '' });
@@ -460,44 +607,59 @@
     async function edit(action) {
       await ready();
       if (building) await building;
-      await writes.catch(() => {});
-      const next = await normalizeAsync(snapshot);
-      if (action.type === 'enable') next.enabled = !!action.enabled;
-      else if (action.type === 'select') {
-        next.activeId = action.id;
-        if (typeof action.enabled === 'boolean') next.enabled = action.enabled;
+      let validationError = null;
+      try {
+        await commit(async (current) => {
+          const next = await normalizeAsync(current);
+          if (action.type === 'enable') next.enabled = !!action.enabled;
+          else if (action.type === 'select') {
+            next.activeId = action.id;
+            if (typeof action.enabled === 'boolean') next.enabled = action.enabled;
+          }
+          else if (action.type === 'delete') {
+            next.profiles = next.profiles.filter((p) => p.id !== action.id);
+            if (next.activeId === action.id) next.activeId = 'auto';
+          } else if (action.type === 'save') {
+            const name = clean(action.name), labels = tags(action.tags);
+            if (!name || !labels.length) { validationError = new Error('请填写画像名称并添加至少一个标签'); throw validationError; }
+            const old = next.profiles.find((p) => p.id === action.id);
+            if (!old && next.profiles.length >= 20) { validationError = new Error('最多保存 20 份画像，请先删除不需要的画像'); throw validationError; }
+            const id = old?.id || `p${Date.now().toString(36)}${Math.random().toString(36).slice(2, 7)}`;
+            const profile = { id, name, tags: labels };
+            next.profiles = old ? next.profiles.map((p) => p.id === id ? profile : p) : [...next.profiles, profile];
+            next.activeId = id;
+          }
+          return next;
+        }, feedChanged);
+      } catch (error) {
+        if (error !== validationError) emit({ error: '画像保存失败，请重试' });
+        throw error;
       }
-      else if (action.type === 'delete') {
-        next.profiles = next.profiles.filter((p) => p.id !== action.id);
-        if (next.activeId === action.id) next.activeId = 'auto';
-      } else if (action.type === 'save') {
-        const name = clean(action.name), labels = tags(action.tags);
-        if (!name || !labels.length) throw new Error('请填写画像名称并添加至少一个标签');
-        const old = next.profiles.find((p) => p.id === action.id);
-        if (!old && next.profiles.length >= 20) throw new Error('最多保存 20 份画像，请先删除不需要的画像');
-        const id = old?.id || `p${Date.now().toString(36)}${Math.random().toString(36).slice(2, 7)}`;
-        const profile = { id, name, tags: labels };
-        next.profiles = old ? next.profiles.map((p) => p.id === id ? profile : p) : [...next.profiles, profile];
-        next.activeId = id;
-      }
-      try { await commit(next, feedChanged); } catch (error) { emit({ error: '画像保存失败，请重试' }); throw error; }
     }
     const enqueue = (operation) => { const task = edits.catch(() => {}).then(operation); edits = task; return task; };
-    async function generateDaily(force = false) {
+    async function generateDaily(force = false, { resume = false } = {}) {
       await ready();
       if (disposed) return;
-      if (dailyBuilding) return dailyBuilding;
+      if (dailyJob) {
+        const sameContext = dailyJob.epoch === dailyEpoch && (!force || dailyJob.force);
+        if (sameContext) return dailyJob.promise;
+        dailyEpoch++;
+        await dailyJob.promise.catch(() => {});
+        if (disposed) return;
+      }
       const cached = D.current(snapshot.daily);
       const old = cached?.source === D.SOURCE ? cached : null;
-      if (!force && old && (old.complete || old.error && Date.now() - old.updatedAt < 60000)) return old;
+      if (!force && old && (old.complete || !resume && old.error && Date.now() - old.updatedAt < 60000)) return old;
       const finishDaily = beginDaily();
-      dailyBuilding = (async () => {
+      const epoch = dailyEpoch;
+      const job = { epoch, force, promise: null };
+      job.promise = (async () => {
         emit({ dailyBusy: true, dailyError: '' });
         const profileId = snapshot.profiles.some(p => p.id === snapshot.daily.profileId) ? snapshot.daily.profileId : 'auto';
         const strict = profileId === 'auto' ? null : snapshot.profiles.find(p => p.id === profileId);
-        const ignored = new Set(D.activeRules(snapshot.daily.ignored).map(D.canonical));
-        const searchProfile = { tags: (strict?.tags || snapshot.auto.tags).filter(t => !ignored.has(D.canonical(t.name))) };
-        const epoch = dailyEpoch, deadline = Date.now() + 90000;
+        const ignored = new Set(D.activeRules(snapshot.daily.ignored).map((v) => keyOf(D.canonical(v))));
+        const searchProfile = { tags: (strict?.tags || snapshot.auto.tags).filter(t => !ignored.has(keyOf(D.canonical(t.name)))) };
+        const deadline = Date.now() + 90000;
         const stopped = () => disposed || epoch !== dailyEpoch || snapshot.daily.profileId !== profileId;
         const source = M.create({ get, cache: dailyCache, profile: searchProfile, state: () => snapshot.daily, stopped: () => stopped() || Date.now() >= deadline,
           decode: compute ? (body,kind) => compute('dailySourceDecode',body,kind) : M.decode });
@@ -533,10 +695,15 @@
             const pending = [];
             // Reserve only a few candidates per artist per recall round; rejected
             // versions do not permanently exclude that artist from later rounds.
+            const existingCounts = new Map();
+            for (const t of entry.tracks) {
+              const k = D.songText(t.song?.artists?.[0]);
+              if (k) existingCounts.set(k, (existingCounts.get(k) || 0) + 1);
+            }
             const counts = new Map();
             for (; consumed < source.pool.length && pending.length < 24; consumed++) {
               const song = source.pool[consumed], artist = D.songText(song.artists[0]);
-              const existing = entry.tracks.filter(t => D.songText(t.song?.artists?.[0]) === artist).length;
+              const existing = existingCounts.get(artist) || 0;
               if (existing >= artistLimit || (counts.get(artist)||0) >= Math.max(3,artistLimit)) continue;
               counts.set(artist,(counts.get(artist)||0)+1); pending.push(song);
             }
@@ -563,8 +730,9 @@
         }
         await save(true);
         return entry;
-      })().catch((e) => { emit({ dailyError: e.message }); }).finally(() => { dailyBuilding = null; emit({ dailyBusy: false }); finishDaily(); });
-      return dailyBuilding;
+      })().catch((e) => { emit({ dailyError: e.message }); }).finally(() => { if (dailyJob === job) dailyJob = null; emit({ dailyBusy: false }); finishDaily(); });
+      dailyJob = job;
+      return job.promise;
     }
     return { ready, refresh, edit: (action) => enqueue(() => edit(action)),
       generateDaily,
@@ -580,8 +748,9 @@
         }, false);
       },
       async recordListening(event) {
+        if (disposed) return;
         await ready();
-        if (disposed || !D.compact(event.track)) return;
+        if (!D.compact(event.track)) return;
         await commit(() => compute ? compute('profileListening', syncValue, event)
           : { ...syncValue, daily: D.feedback(syncValue.daily, event) }, false, true);
       },
@@ -603,9 +772,9 @@
         };
         flush();
       },
-      dispose() { disposed = true; clearTimeout(refreshTimer); refreshTimer = null; listeners.clear(); },
+      dispose() { disposed = true; dailyEpoch++; clearTimeout(refreshTimer); refreshTimer = null; listeners.clear(); },
       setActive(active) {
-        disposed = !active; clearTimeout(refreshTimer); refreshTimer = null;
+        disposed = !active; if (!active) dailyEpoch++; clearTimeout(refreshTimer); refreshTimer = null;
         if (active) ready().then(scheduleLearning).catch(() => {});
       },
       async exportSync() {
@@ -673,11 +842,12 @@
     if (lines.length > 30) throw new Error('每份画像最多 30 个标签');
     return tags(lines.map((line) => {
       const match = line.match(/^(.*?)(?:[:：=]\s*(\d+(?:\.\d+)?))?$/);
-      const name = clean(match[1]), weight = match[2] == null ? 50 : Number(match[2]);
-      if (!name || name.length > 40 || weight < 1 || weight > 100 || /[:：=]/.test(name)) throw new Error('标签格式应为「标签:权重」，权重为 1–100');
-      return { name, weight };
+      const rawName = String(match[1] || '').normalize('NFKC').replace(/<[^>]*>/g, '').trim();
+      const weight = match[2] == null ? 50 : Number(match[2]);
+      if (!rawName || rawName.length > 40 || weight < 1 || weight > 100 || /[:：=]/.test(rawName)) throw new Error('标签格式应为「标签:权重」，权重为 1–100');
+      return { name: rawName, weight };
     }));
   }
   const tagsText = (labels) => tags(labels).map((tag) => `${tag.name}:${tag.weight}`).join('\n');
-  return { prepareBuild, finishBuild, parseTagsText, tagsText, tags, normalize, syncState, reconcile, infer, recentLikes, recentSamples, activeProfile, isStrict, queries, rank, blend, createManager };
+  return { prepareBuild, finishBuild, parseTagsText, tagsText, tags, normalize, syncState, reconcile, reconcileNormalized, infer, recentLikes, recentSamples, activeProfile, isStrict, queries, rank, blend, createManager };
 });

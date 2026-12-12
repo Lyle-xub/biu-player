@@ -45,7 +45,11 @@ export function CloudSyncProvider({children}) {
       setReady(true);
     })().catch(e=>publish({error:e.message || '云同步初始化失败'}));
     const subscription=AppState.addEventListener('change',state=>{
-      if(state==='active')runner.current?.resume();else runner.current?.stop();
+      if(state==='active') {
+        accountUpdates.current=accountUpdates.current.catch(()=>{}).then(()=>{
+          if(mounted.current && AppState.currentState==='active') runner.current?.resume();
+        });
+      } else runner.current?.stop();
     });
     return()=>{cancelled=true;mounted.current=false;subscription.remove();runner.current?.stop();};
   },[]);

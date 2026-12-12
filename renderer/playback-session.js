@@ -16,27 +16,37 @@
     }
     if (typeof out.pic !== 'string' || out.pic.startsWith('blob:')) delete out.pic;
     if (value.isLive) out.isLive = true;
-    if (value.isSegment && number(value.to) > number(value.from)) {
-      Object.assign(out, { isSegment: true, from: Math.max(0, number(value.from)), to: value.to });
+    if (value.isSegment) {
+      const from = number(value.from, NaN);
+      const to = number(value.to, NaN);
+      if (from >= 0 && to > from) Object.assign(out, { isSegment: true, from, to });
     }
     if (value.lyricRef && typeof value.lyricRef === 'object') {
-      out.lyricRef = {};
+      const ref = {};
+      let hasRef = false;
       for (const name of ['source', 'id', 'songmid']) {
         const field = value.lyricRef[name];
-        if (typeof field === 'string' || Number.isFinite(field)) out.lyricRef[name] = field;
+        if (typeof field === 'string' || Number.isFinite(field)) { ref[name] = field; hasRef = true; }
       }
+      if (hasRef) out.lyricRef = ref;
     }
     return out;
   }
   function normalize(value) {
     if (!value || typeof value !== 'object' || value.version !== 1) return null;
-    const entries = Array.isArray(value.queue) ? value.queue.map(track) : [];
-    const queue = entries.filter(Boolean);
+    const rawQueue = Array.isArray(value.queue) ? value.queue : [];
+    const queue = [];
     const current = track(value.current);
-    const preferred = Number.isInteger(value.qi) && value.qi >= 0 && entries[value.qi];
-    const qi = current && preferred && key(preferred) === key(current)
-      ? entries.slice(0, value.qi).filter(Boolean).length
-      : current ? queue.findIndex((t) => key(t) === key(current)) : -1;
+    const currentKey = current ? key(current) : '';
+    const targetRawQi = Number.isInteger(value.qi) && value.qi >= 0 && value.qi < rawQueue.length ? value.qi : -1;
+    let qi = -1;
+    for (let i = 0; i < rawQueue.length; i++) {
+      const item = track(rawQueue[i]);
+      if (!item) continue;
+      if (i === targetRawQi && current && key(item) === currentKey) qi = queue.length;
+      queue.push(item);
+    }
+    if (qi < 0 && current) qi = queue.findIndex((t) => key(t) === currentKey);
     return {
       version: 1, queue, current, qi,
       queueName: typeof value.queueName === 'string' ? value.queueName : '',

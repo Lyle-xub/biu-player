@@ -6,8 +6,10 @@ import { VCard } from './VCard.jsx';
  * upFol / upTabs / upMore 的点击绑定仍在 controller initUpPage（id 不变），
  * tab 的 on class 与 upVideos/upDyns/upMoreWrap 的 hidden 由组件按 slice.tab 渲染。 */
 export default function UpView() {
-  const up = useSlice('up');
-  const follows = useSlice('follows') || {};
+  const view = useSlice('view');
+  const active = !view || view === 'up';
+  const up = useSlice('up', active);
+  const follows = useSlice('follows', active) || {};
   const A = window.biuActions;
   const mid = up ? up.mid : 0;
   const followed = !!follows[mid];
@@ -22,7 +24,7 @@ export default function UpView() {
       <div className="up-head">
         <span className="up-face" id="upFace">{up && up.face !== undefined
           ? (up.face
-            ? <img src={up.face} alt="" />
+            ? <img src={typeof window !== 'undefined' && window.optimizedCoverUrl ? window.optimizedCoverUrl(up.face, 192, 192) : up.face} decoding="async" alt="" />
             : <span style={{ display: 'contents' }} dangerouslySetInnerHTML={{ __html: window.coverSVG(70) }} />)
           : null}</span>
         <div className="up-head-meta">
@@ -47,7 +49,7 @@ export default function UpView() {
       <div className="up-dyns" id="upDyns" hidden={tab !== 'dyn'}>
         {dyns.length
           ? dyns.map((d, i) => (
-            <div key={`dyn-${d.bvid || i}`} className={`dyn-card${d.bvid ? ' dyn-video' : ''}`}
+            <div key={`dyn-${d.bvid || 'p'}-${i}`} className={`dyn-card${d.bvid ? ' dyn-video' : ''}`}
               data-bvid={d.bvid || undefined}
               onClick={d.bvid ? () => A.playDynVideo(d.bvid) : undefined}>
               <div className="dyn-body">
@@ -56,8 +58,8 @@ export default function UpView() {
                 <small>{d.time}</small>
               </div>
               {d.kind === 'video' && d.pic
-                ? <div className="dyn-th"><img src={d.pic} loading="lazy" alt="" /><span className="dur-b num">视频</span></div>
-                : (d.pic ? <div className="dyn-pic"><img src={d.pic} loading="lazy" alt="" /></div> : null)}
+                ? <div className="dyn-th"><img src={typeof window !== 'undefined' && window.optimizedCoverUrl ? window.optimizedCoverUrl(d.pic, 480, 270) : d.pic} loading="lazy" decoding="async" alt="" /><span className="dur-b num">视频</span></div>
+                : (d.pic ? <div className="dyn-pic"><img src={typeof window !== 'undefined' && window.optimizedCoverUrl ? window.optimizedCoverUrl(d.pic, 480, 480) : d.pic} loading="lazy" decoding="async" alt="" /></div> : null)}
             </div>
           ))
           : (up && up.dynsHint ? <div className="list-hint">{up.dynsHint}</div> : null)}

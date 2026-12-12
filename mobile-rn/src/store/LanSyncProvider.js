@@ -67,7 +67,14 @@ export function LanSyncProvider({ children }) {
     const getLibrary = (...args) => syncHandlers.current.getSyncLibrary(...args);
     const applyLibrary = (...args) => syncHandlers.current.applySyncLibrary(...args);
     let stopped = false, receiver;
-    const report = (patch) => { if (!stopped) setStatus((before) => ({ ...before, ...patch })); };
+    const report = (patch) => {
+      if (!stopped) setStatus((before) => {
+        for (const key of Object.keys(patch)) {
+          if (!Object.is(before[key], patch[key])) return { ...before, ...patch };
+        }
+        return before;
+      });
+    };
     if (NativeModules.TcpSockets) {
       try {
         const tcp = require('react-native-tcp-socket');

@@ -17,7 +17,11 @@ contextBridge.exposeInMainWorld('bili', {
   ncmRecognize: (payload) => ipcRenderer.invoke('ncm:recognize', payload),
   // 下载整文件视频：{ url, filename } → { ok, path? , canceled? , message? }；进度经 onDownloadProgress
   downloadStart: (payload) => ipcRenderer.invoke('download:start', payload),
-  onDownloadProgress: (cb) => ipcRenderer.on('download:progress', (_event, p) => cb(p)),
+  onDownloadProgress: (cb) => {
+    const listener = (_event, p) => cb(p);
+    ipcRenderer.on('download:progress', listener);
+    return () => ipcRenderer.removeListener('download:progress', listener);
+  },
   // B 站登录（Cookie 仅保存在 Electron session）
   authStatus: (options) => ipcRenderer.invoke('auth:status', options),
   authQrStart: () => ipcRenderer.invoke('auth:qr-start'),
@@ -28,7 +32,11 @@ contextBridge.exposeInMainWorld('bili', {
   authSmsSend: (payload) => ipcRenderer.invoke('auth:sms-send', payload),
   authSmsLogin: (payload) => ipcRenderer.invoke('auth:sms-login', payload),
   authLogout: () => ipcRenderer.invoke('auth:logout'),
-  onAuthChanged: (cb) => ipcRenderer.on('auth:changed', (_event, auth) => cb(auth)),
+  onAuthChanged: (cb) => {
+    const listener = (_event, auth) => cb(auth);
+    ipcRenderer.on('auth:changed', listener);
+    return () => ipcRenderer.removeListener('auth:changed', listener);
+  },
   // 本地数据仓（likes / 自建歌单 / 历史）：主进程 JSON 文件，带原子写入与 .bak
   storeGet: (key) => ipcRenderer.invoke('store:get', key),
   storeSet: (key, val) => ipcRenderer.send('store:set', key, val),
@@ -76,5 +84,9 @@ contextBridge.exposeInMainWorld('bili', {
   // 桌面歌词
   lyricToggle: (on) => ipcRenderer.send('lyric:toggle', on),
   lyricLine: (payload) => ipcRenderer.send('lyric:line', payload),
-  onLyricClosed: (cb) => ipcRenderer.on('lyric:closed', () => cb()),
+  onLyricClosed: (cb) => {
+    const listener = () => cb();
+    ipcRenderer.on('lyric:closed', listener);
+    return () => ipcRenderer.removeListener('lyric:closed', listener);
+  },
 });

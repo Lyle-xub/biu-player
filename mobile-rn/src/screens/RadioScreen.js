@@ -15,7 +15,7 @@ import { IconRadio } from '../components/icons';
 import RemoteImage from '../components/RemoteImage';
 import FollowedLives from '../components/FollowedLives';
 
-function RoomCard({ room, active, onPress }) {
+const RoomCard = React.memo(function RoomCard({ room, active, onPress }) {
   return (
     <TouchableOpacity style={[styles.card, active && styles.cardActive]} activeOpacity={0.85} onPress={onPress}>
       <View>
@@ -35,10 +35,10 @@ function RoomCard({ room, active, onPress }) {
       </View>
     </TouchableOpacity>
   );
-}
+});
 
 export default function RadioScreen({ navigation }) {
-  const { playQueue, current, playing } = usePlayer();
+  const { playQueue, current, playing } = usePlayer(['playQueue', 'current', 'playing']);
   const [list, setList] = useState([]);
   const [page, setPage] = useState(1);
   const [loading, setLoading] = useState(true);
@@ -63,7 +63,12 @@ export default function RadioScreen({ navigation }) {
     try {
       const rooms = await bili.rooms(p);
       if (token !== request.current) return;
-      setList((prev) => (p === 1 ? rooms : [...prev, ...rooms.filter((r) => !prev.some((x) => x.roomid === r.roomid))]));
+      setList((prev) => {
+        if (p === 1) return rooms;
+        const seen = new Set(prev.map((x) => x.roomid));
+        const added = rooms.filter((r) => !seen.has(r.roomid));
+        return added.length ? [...prev, ...added] : prev;
+      });
       setPage(p);
       setHasMore(rooms.length > 0);
     } catch (e) {
@@ -100,12 +105,12 @@ export default function RadioScreen({ navigation }) {
         numColumns={2}
         optimizeItemArrangement
         keyExtractor={(r) => String(r.roomid)}
-        renderItem={({ item }) => (
+        renderItem={({ item, index }) => (
           <View style={styles.masonryItem}>
             <RoomCard
               room={item}
               active={!!current && current.isLive && current.roomid === item.roomid && playing}
-              onPress={() => watch(list, list.findIndex((room) => room.roomid === item.roomid))}
+              onPress={() => watch(list, index)}
             />
           </View>
         )}

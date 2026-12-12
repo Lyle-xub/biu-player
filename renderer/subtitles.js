@@ -32,8 +32,9 @@
     }
     return fields;
   }
-  const utf8 = (bytes) => typeof TextDecoder === 'function'
-    ? new TextDecoder('utf-8', { fatal: true }).decode(bytes)
+  const textDecoder = typeof TextDecoder === 'function' ? new TextDecoder('utf-8', { fatal: true }) : null;
+  const utf8 = (bytes) => textDecoder
+    ? textDecoder.decode(bytes)
     : decodeURIComponent(Array.from(bytes, (b) => '%' + b.toString(16).padStart(2, '0')).join(''));
   function parseWebSubtitleResponse(input) {
     if (Array.isArray(input)) {
@@ -41,21 +42,30 @@
       input = Uint8Array.from(input);
     }
     if (!(input instanceof Uint8Array) || input.length > 2 * 1024 * 1024) throw new Error('字幕元数据不是二进制');
-    const data = byteFields(input).find((f) => f.field === 1);
-    if (!data) return [];
-    return byteFields(data.bytes).filter((f) => f.field === 3).map((f) => {
-      const fields = byteFields(f.bytes);
-      const text = (number) => {
-        const value = fields.find((item) => item.field === number);
-        return value ? utf8(value.bytes) : '';
-      };
-      return { lan: text(3), lan_doc: text(4), subtitle_url: text(5) };
-    }).filter((track) => track.subtitle_url);
+    const containers = byteFields(input).filter((f) => f.field === 1);
+    if (!containers.length) return [];
+    const tracks = [];
+    for (const data of containers) {
+      for (const f of byteFields(data.bytes)) {
+        if (f.field !== 3) continue;
+        const fields = byteFields(f.bytes);
+        let lan = '', lanDoc = '', url = '';
+        for (const item of fields) {
+          if (item.field === 3) lan = utf8(item.bytes);
+          else if (item.field === 4) lanDoc = utf8(item.bytes);
+          else if (item.field === 5) url = utf8(item.bytes);
+        }
+        if (url) tracks.push({ lan, lan_doc: lanDoc, subtitle_url: url });
+      }
+    }
+    return tracks;
   }
   function subtitleUrl(value) {
     if (typeof value !== 'string') return null;
+    const trimmed = value.trim();
+    if (!trimmed) return null;
     try {
-      const url = new URL(value.startsWith('//') ? 'https:' + value : value.replace(/^http:/, 'https:'));
+      const url = new URL(trimmed.startsWith('//') ? 'https:' + trimmed : trimmed.replace(/^http:/i, 'https:'));
       return url.protocol === 'https:' && /(^|\.)(hdslb\.com|bilibili\.com|bilivideo\.(com|cn))$/i.test(url.hostname)
         && !url.username && !url.password ? url.href : null;
     } catch { return null; }
@@ -82,7 +92,12 @@
     }
     async function readTracks(tracks) {
       if (!Array.isArray(tracks)) return null;
-      const rank = (s) => /^(ai-)?zh|中文/i.test(String(s?.lan || '') + ' ' + String(s?.lan_doc || '')) ? 0 : 1;
+      const rank = (s) => {
+        const lan = String(s?.lan || ''), doc = String(s?.lan_doc || '');
+        if (/^zh(?:[-_]|$)/i.test(lan) || (/中文/.test(doc) && !/^ai-/i.test(lan) && !/自动/.test(doc))) return 0;
+        if (/^ai-zh/i.test(lan) || /中文/.test(doc)) return 1;
+        return 2;
+      };
       const tried = new Set();
       for (const track of [...tracks].sort((a, b) => rank(a) - rank(b))) {
         const url = subtitleUrl(track?.subtitle_url);
@@ -91,7 +106,7 @@
         try {
           const json = JSON.parse(await request(url));
           const lines = (Array.isArray(json.body) ? json.body : []).map((line) => ({
-            from: Number(line?.from), to: Number(line?.to), text: String(line?.content || '').trim(),
+            from: Number(line?.from), to: Number(line?.to), text: String(line?.content ?? '').trim(),
           })).filter((line) => line.text && Number.isFinite(line.from) && Number.isFinite(line.to) && line.from >= 0 && line.to > line.from)
             .sort((a, b) => a.from - b.from);
           if (lines.length) return lines;

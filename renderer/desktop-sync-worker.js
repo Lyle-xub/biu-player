@@ -8,15 +8,15 @@ function compute(operation, args) {
     case 'stringify': return JSON.stringify(args[0]);
     case 'libraryNormalize': return normalize(...args);
     case 'libraryReconcile': return reconcile(...args);
-    case 'libraryFingerprint': return createHash('sha256').update(JSON.stringify(normalize(args[0]))).digest('hex');
+    case 'libraryFingerprint': return createHash('sha256').update(JSON.stringify(normalize(...args))).digest('hex');
     case 'libraryPreview': return JSON.stringify(normalize(...args), null, 2).slice(0, 32000);
     case 'lanRevision': return createHash('md5').update(JSON.stringify(normalize(...args))).digest('hex');
     case 'lanMerge': {
       const [bytes, local, options, envelope] = args;
       const body = JSON.parse(Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength).toString('utf8'));
-      if (!/^[\w-]{8,80}$/.test(body.clientId || '')) throw new Error('设备标识无效');
+      if (!body || typeof body !== 'object' || Array.isArray(body) || typeof body.clientId !== 'string' || !/^[\w-]{8,80}$/.test(body.clientId)) throw new Error('设备标识无效');
       const before = normalize(local, options);
-      const library = reconcile(body.base ? normalize(body.base, options) : null, before, normalize(body.library, options));
+      const library = reconcile(body.base || null, before, body.library, { ...(options || {}), _preNormalizedLocal: true });
       const raw = JSON.stringify(library);
       const revision = createHash('md5').update(raw).digest('hex');
       const counts = { likes: library.likes.length, library: libraryCount(library), playlists: library.playlists.length, profiles: profileCount(library) };
@@ -32,7 +32,7 @@ function compute(operation, args) {
 if (!isMainThread) {
   parentPort.on('message', ({ id, operation, args }) => {
     try { parentPort.postMessage({ id, value: compute(operation, args) }); }
-    catch (error) { parentPort.postMessage({ id, error: { name: error.name, message: error.message } }); }
+    catch (error) { parentPort.postMessage({ id, error: { name: error?.name || 'Error', message: error?.message || String(error) } }); }
   });
 }
 
@@ -48,6 +48,7 @@ function createDesktopSyncCompute() {
       pending.clear();
     };
     thread.on('error', failed);
+    thread.on('messageerror', failed);
     thread.on('exit', () => failed(new Error('同步计算已停止，请重试')));
     thread.on('message', ({ id, value, error }) => {
       const task = pending.get(id);

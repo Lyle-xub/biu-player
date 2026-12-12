@@ -1,5 +1,5 @@
 /* Biu Player RN · 搜索：B 站全分区视频 / UP 主，视频点击即播，UP 主进空间页 */
-import React, { useCallback, useEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   ActivityIndicator, FlatList, Image, Keyboard, StyleSheet, Text, TextInput, TouchableOpacity, View,
 } from 'react-native';
@@ -19,11 +19,12 @@ const ORDERS = [
   { key: 'stow', label: '最多收藏' },
 ];
 
-function UpRow({ up, onPress }) {
+const UpRow = React.memo(function UpRow({ up, onPress }) {
+  const faceSource = useMemo(() => (up.pic ? { uri: up.pic, headers: imageHeaders() } : null), [up.pic]);
   return (
     <TouchableOpacity style={styles.upRow} activeOpacity={0.75} onPress={onPress}>
-      {up.pic ? (
-        <Image source={{ uri: up.pic, headers: imageHeaders() }} style={styles.upFace} />
+      {faceSource ? (
+        <Image source={faceSource} style={styles.upFace} />
       ) : (
         <View style={[styles.upFace, styles.upFaceFallback]}>
           <IconUser size={20} color={colors.text3} />
@@ -38,10 +39,10 @@ function UpRow({ up, onPress }) {
       </View>
     </TouchableOpacity>
   );
-}
+});
 
 export default function SearchScreen({ navigation, route }) {
-  const { playQueue, current, resolveTrackUp } = usePlayer();
+  const { playQueue, current, resolveTrackUp } = usePlayer(['playQueue', 'current', 'resolveTrackUp']);
   const openUp = (track) => openTrackUp(navigation, track, resolveTrackUp);
   const [keyword, setKeyword] = useState('');
   const [seg, setSeg] = useState('video'); // video | up
@@ -55,7 +56,10 @@ export default function SearchScreen({ navigation, route }) {
   const [searched, setSearched] = useState(false);
   const kwRef = useRef('');
   const inputRef = useRef(null);
+  const requestRef = useRef(0);
+  const loadingMoreRef = useRef(false);
   const fromHome = route?.name === 'SearchInput';
+  useEffect(() => () => { requestRef.current += 1; }, []);
   useEffect(() => {
     if (!fromHome) return;
     let finished = false;
@@ -70,24 +74,44 @@ export default function SearchScreen({ navigation, route }) {
   }, [fromHome, navigation]);
 
   const run = useCallback(async (kw, p = 1, s = seg, ord = order) => {
-    if (!kw.trim()) return;
+    const trimmed = kw.trim();
+    if (!trimmed) return;
+    if (p > 1 && loadingMoreRef.current) return;
+    const token = ++requestRef.current;
+    loadingMoreRef.current = p > 1;
     Keyboard.dismiss();
     if (p === 1) setLoading(true); else setLoadingMore(true);
     setError(null);
     try {
       const r = s === 'up'
-        ? await bili.searchUps(kw.trim(), p)
-        : await bili.search(kw.trim(), ord, 0, p);
-      setList((prev) => (p === 1 ? r.list : [...prev, ...r.list]));
+        ? await bili.searchUps(trimmed, p)
+        : await bili.search(trimmed, ord, 0, p);
+      if (token !== requestRef.current) return;
+      setList((prev) => {
+        if (p === 1) return r.list;
+        const keyOf = (item) => (s === 'up' ? item.mid : (item.bvid || item.aid));
+        const seen = new Set(prev.map(keyOf));
+        const added = r.list.filter((item) => {
+          const k = keyOf(item);
+          if (!k || seen.has(k)) return false;
+          seen.add(k);
+          return true;
+        });
+        return added.length ? [...prev, ...added] : prev;
+      });
       setPage(r.page || p);
       setNumPages(r.numPages || 1);
       setSearched(true);
     } catch (e) {
+      if (token !== requestRef.current) return;
       setError(String(e.message || e));
       if (p === 1) setList([]);
     } finally {
-      setLoading(false);
-      setLoadingMore(false);
+      if (token === requestRef.current) {
+        loadingMoreRef.current = false;
+        setLoading(false);
+        setLoadingMore(false);
+      }
     }
   }, [seg, order]);
 

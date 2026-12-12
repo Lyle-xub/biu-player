@@ -1,13 +1,19 @@
-import React, { memo, useCallback, useRef, useState } from 'react';
+import React, { memo, useCallback, useMemo, useRef, useState } from 'react';
 import { peek, useSlice } from '../store.js';
+
+const coverSrcOf = (src, w = 480, h = w) => (
+  src && typeof window !== 'undefined' && typeof window.optimizedCoverUrl === 'function'
+    ? window.optimizedCoverUrl(src, w, h)
+    : src
+);
 
 /* 通用歌单卡片：DOM 结构与 controller 的 gcardHTML 完全一致
  * （cover 内依次为 封面 / badge / count 胶囊 / cover-loading 占位）。 */
-export function GCard({ title, meta, cover, badge, id, extraAttrs, onClick }) {
+export const GCard = memo(function GCard({ title, meta, cover, badge, id, extraAttrs, onClick }) {
   // React 元素也有 type: 'svg' / 'img'，必须先与封面数据描述对象区分。
   const isElement = React.isValidElement(cover);
   const isImg = !isElement && cover && cover.type === 'img';
-  const src = isImg ? cover.src : null;
+  const src = isImg ? coverSrcOf(cover.src, 480, 480) : null;
   const [readySrc, setReadySrc] = useState(null);
   const ready = !isImg || readySrc === src;
   const pendingDecode = useRef(null);
@@ -36,7 +42,7 @@ export function GCard({ title, meta, cover, badge, id, extraAttrs, onClick }) {
     <div className={`gcard${ready ? ' cover-ready' : ''}`} id={id} {...extraAttrs} onClick={onClick}>
       <div className="cover">
         {isElement ? cover : isImg
-          ? <img src={cover.src} loading={cover.lazy ? 'lazy' : undefined}
+          ? <img src={src} loading={cover.lazy ? 'lazy' : undefined}
               decoding={cover.lazy ? 'async' : undefined} alt=""
               ref={imgRef} onLoad={(e) => decodeThenReveal(e.currentTarget)} onError={reveal} />
           : (cover && cover.type === 'svg'
@@ -49,7 +55,7 @@ export function GCard({ title, meta, cover, badge, id, extraAttrs, onClick }) {
       <h4>{title}</h4><p>{meta}</p>
     </div>
   );
-}
+});
 
 const likesCover = (
   <svg viewBox="0 0 400 400">
@@ -62,7 +68,9 @@ const likesCover = (
 );
 
 export function GridMy() {
-  const data = useSlice('lib.my');
+  const view = useSlice('view');
+  const active = !view || view === 'library';
+  const data = useSlice('lib.my', active);
   const A = window.biuActions;
   return (
     <div className="grid" id="grid-my">
@@ -104,22 +112,27 @@ export function GridMy() {
 
 // 父列表追加时只挂载新卡片。回调读取最新队列，避免 memo 后仍播放旧的分页数据。
 const RecommendationCard = memo(function RecommendationCard({ track: t, index }) {
+  const extraAttrs = useMemo(() => ({ 'data-ri': index }), [index]);
+  const cover = useMemo(() => (t.pic
+    ? { type: 'img', src: t.pic, lazy: true }
+    : { type: 'svg', html: window.coverSVG(t.seed || 1, 400) }), [t.pic, t.seed]);
+  const handleClick = useCallback(() => {
+    const tracks = peek('lib.rec')?.tracks;
+    if (tracks?.[index]) window.biuActions.setQueue(tracks, '为你推荐 · Bilibili', index);
+  }, [index]);
   return (
     <GCard title={t.title}
       meta={t.recommendationReason || t.up || t.tname || '音乐'}
-      extraAttrs={{ 'data-ri': index }}
-      cover={t.pic
-        ? { type: 'img', src: t.pic, lazy: true }
-        : { type: 'svg', html: window.coverSVG(t.seed || 1, 400) }}
-      onClick={() => {
-        const tracks = peek('lib.rec')?.tracks;
-        if (tracks?.[index]) window.biuActions.setQueue(tracks, '为你推荐 · Bilibili', index);
-      }} />
+      extraAttrs={extraAttrs}
+      cover={cover}
+      onClick={handleClick} />
   );
 });
 
 export function GridRec() {
-  const data = useSlice('lib.rec');
+  const view = useSlice('view');
+  const active = !view || view === 'library';
+  const data = useSlice('lib.rec', active);
   return (
     <div className="grid" id="grid-rec">
       {data && (data.hint

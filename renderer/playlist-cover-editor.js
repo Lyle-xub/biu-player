@@ -8,7 +8,7 @@
   const clamp = (v, min, max) => Math.max(min, Math.min(max, v));
   function layout(width, height, zoom = 1, x = 0, y = 0) {
     const scale = SIZE / Math.min(width, height) * clamp(zoom, 1, 4);
-    const w = width * scale, h = height * scale;
+    const w = Math.max(SIZE, width * scale), h = Math.max(SIZE, height * scale);
     return { scale, w, h, x: clamp(x, -(w - SIZE) / 2, (w - SIZE) / 2),
       y: clamp(y, -(h - SIZE) / 2, (h - SIZE) / 2) };
   }
@@ -38,11 +38,13 @@
       const slider = mask.querySelector('input'), output = mask.querySelector('output');
       const save = mask.querySelector('[data-action="save"]'), reset = mask.querySelector('[data-action="reset"]');
       const img = new Image();
-      let url, ready = false, finished = false, zoom = 1, x = 0, y = 0, drag;
+      let url, ready = false, finished = false, zoom = 1, x = 0, y = 0, drag, rafId = 0;
       const finish = (value, error) => {
         if (finished) return;
         finished = true;
+        if (rafId) { cancelAnimationFrame(rafId); rafId = 0; }
         img.onload = img.onerror = null;
+        img.src = '';
         if (url) URL.revokeObjectURL(url);
         document.removeEventListener('keydown', keydown, true);
         mask.remove();
@@ -51,13 +53,18 @@
         if (error) reject(error); else resolve(value);
       };
       const cancel = () => finish(null);
-      const draw = () => {
-        if (!ready) return;
+      const drawNow = () => {
+        if (rafId) { cancelAnimationFrame(rafId); rafId = 0; }
+        if (!ready || !ctx) return;
         const p = layout(img.naturalWidth, img.naturalHeight, zoom, x, y);
         x = p.x; y = p.y;
         ctx.fillStyle = '#151713'; ctx.fillRect(0, 0, SIZE, SIZE);
         ctx.drawImage(img, (SIZE - p.w) / 2 + x, (SIZE - p.h) / 2 + y, p.w, p.h);
         slider.value = zoom; output.value = `${Math.round(zoom * 100)}%`;
+      };
+      const draw = () => {
+        if (!ready || rafId) return;
+        rafId = requestAnimationFrame(drawNow);
       };
       const keydown = (e) => {
         // Keep player hotkeys and the underlying playlist dialog out of this modal.
@@ -85,7 +92,7 @@
       reset.onclick = () => { zoom = 1; x = y = 0; draw(); };
       save.onclick = () => {
         if (!ready) return;
-        try { finish(canvas.toDataURL('image/jpeg', .82)); }
+        try { drawNow(); finish(canvas.toDataURL('image/jpeg', .82)); }
         catch (_) { finish(null, new Error('封面处理失败，请换一张图片重试')); }
       };
       slider.oninput = () => { zoom = Number(slider.value); draw(); };
@@ -95,22 +102,28 @@
       }, { passive: false });
       stage.onpointerdown = (e) => {
         if (!ready || e.button !== 0 || drag) return;
-        stage.focus(); stage.setPointerCapture(e.pointerId);
-        drag = { id: e.pointerId, x: e.clientX, y: e.clientY, left: x, top: y };
+        const stageWidth = stage.getBoundingClientRect().width;
+        if (!(stageWidth > 0)) return;
+        stage.focus();
+        try { stage.setPointerCapture(e.pointerId); } catch {}
+        drag = { id: e.pointerId, x: e.clientX, y: e.clientY, left: x, top: y, ratio: SIZE / stageWidth };
         stage.classList.add('dragging');
       };
       stage.onpointermove = (e) => {
         if (!drag || drag.id !== e.pointerId) return;
-        const ratio = SIZE / stage.getBoundingClientRect().width;
-        x = drag.left + (e.clientX - drag.x) * ratio; y = drag.top + (e.clientY - drag.y) * ratio; draw();
+        x = drag.left + (e.clientX - drag.x) * drag.ratio; y = drag.top + (e.clientY - drag.y) * drag.ratio; draw();
       };
-      const endDrag = () => { drag = null; stage.classList.remove('dragging'); };
+      const endDrag = (e) => {
+        if (!drag || (e?.pointerId != null && e.pointerId !== drag.id)) return;
+        drag = null; stage.classList.remove('dragging');
+      };
       stage.onpointerup = stage.onpointercancel = stage.onlostpointercapture = endDrag;
       img.onload = () => {
         if (finished) return;
         if (!img.naturalWidth || !img.naturalHeight) { finish(null, new Error('无法读取这张图片')); return; }
+        if (!ctx) { finish(null, new Error('浏览器画布不可用')); return; }
         ready = true; slider.disabled = save.disabled = reset.disabled = false;
-        mask.querySelector('.cover-crop-loading').hidden = true; draw(); stage.focus();
+        mask.querySelector('.cover-crop-loading').hidden = true; drawNow(); stage.focus();
       };
       img.onerror = () => finish(null, new Error('图片读取失败，请选择 JPG、PNG 或 WebP 图片'));
       try { url = URL.createObjectURL(file); img.src = url; }

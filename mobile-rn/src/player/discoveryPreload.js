@@ -21,7 +21,7 @@ function release(entry) {
 }
 
 function detach(entry) {
-  entry.subscriptions?.forEach((subscription) => subscription.remove());
+  entry.subscriptions?.forEach((subscription) => { try { subscription.remove(); } catch {} });
   entry.subscriptions = [];
 }
 
@@ -32,13 +32,13 @@ export function clearDiscoveryPreloads({ defer = false } = {}) {
   // Invalidate now; native decoder teardown must not run inside tab blur.
   entries.forEach(entry => { entry.cancelled = true; entry.retiring = true; });
   if (!entries.length) return;
-  cleanup = cleanup.then(async () => {
+  cleanup = cleanup.catch(() => {}).then(async () => {
     await new Promise(resolve => setTimeout(resolve, 300));
     for (const entry of entries) {
       entry.retiring = false; release(entry);
       await new Promise(resolve => setTimeout(resolve, 16));
     }
-  });
+  }).catch(() => {});
 }
 
 export function takeDiscoveryPreload(track, quality, scope) {
@@ -48,10 +48,13 @@ export function takeDiscoveryPreload(track, quality, scope) {
   prepared.delete(key);
   if (Date.now() - entry.created >= MAX_AGE) { release(entry); return null; }
   const ready = entry.player
-    ? entry.install.then(() => ({ ...entry.source, player: entry.player, loaded: entry.loaded,
-      dispose: () => release(entry),
-      adopt: () => { detach(entry); entry.player = null; },
-    })) : entry.promise;
+    ? entry.install.then(() => {
+      if (entry.cancelled || !entry.player) return entry.source || null;
+      return { ...entry.source, player: entry.player, loaded: entry.loaded,
+        dispose: () => release(entry),
+        adopt: () => { detach(entry); entry.player = null; },
+      };
+    }) : entry.promise;
   if (!entry.player) release(entry);
   return (async () => {
     let timer;
@@ -91,9 +94,9 @@ export function preloadDiscoveryQueue(tracks, quality, scope) {
       const uri = await bili.videoUrl(track.bvid, detail.cid, quality === 1 ? undefined : quality);
       return { cid: detail.cid, dimension: detail.dimension, uri };
     })().catch(() => { fail(); return null; });
-    entry.promise.then(source => { allocation = allocation.then(async () => {
+    entry.promise.then(source => { allocation = allocation.catch(() => {}).then(async () => {
       // Do not allocate another set of decoders while retired ones await release.
-      await cleanup;
+      await cleanup.catch(() => {});
       if (entry.cancelled || !source) return;
       // Even cached URLs must give the new screen a frame before creating each
       // decoder. Serialise creation only; the native buffers still fill in parallel.
@@ -119,6 +122,6 @@ export function preloadDiscoveryQueue(tracks, quality, scope) {
         }).catch(fail);
         // Paused native players buffer without playing audio or taking the media session.
       } catch { fail(); }
-    }); });
+    }).catch(() => {}); });
   }
 }

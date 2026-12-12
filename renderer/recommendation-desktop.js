@@ -50,10 +50,10 @@
         return root.BiuRecommendation.isStrict(instance.getSnapshot());
       },
       mount(element) {
-        unmount?.(); host = element;
+        unmount?.(); unmount = null; host = null;
         const instance = manager();
-        // manager may have mounted the editor while changing accounts.
-        unmount?.(); unmount = root.BiuRecommendationEditor(element, instance);
+        host = element;
+        unmount = root.BiuRecommendationEditor(element, instance);
         instance.ready().catch(() => {});
         return () => { if (host === element) { unmount?.(); unmount = null; host = null; } };
       },

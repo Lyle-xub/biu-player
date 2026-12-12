@@ -7,7 +7,7 @@ import RemoteImage from './RemoteImage';
 import { TrackTitle, TrackArtist } from './TrackAttribution';
 import { useTrackSource } from '../player/trackSource';
 
-export default function TrackRow({ track: originalTrack, onPress, onPressUp, onLongPress, active = false }) {
+const TrackRow = React.memo(function TrackRow({ track: originalTrack, onPress, onPressUp, onLongPress, active = false }) {
   const track = useTrackSource(originalTrack);
   return (
     <TouchableOpacity style={styles.row} activeOpacity={0.75} onPress={onPress} onLongPress={onLongPress} delayLongPress={380}
@@ -25,7 +25,9 @@ export default function TrackRow({ track: originalTrack, onPress, onPressUp, onL
       <Text style={styles.dur}>{fmtDur(track.duration)}</Text>
     </TouchableOpacity>
   );
-}
+});
+
+export default TrackRow;
 
 const styles = StyleSheet.create({
   row: {

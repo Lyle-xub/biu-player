@@ -4,7 +4,9 @@ import { GCard } from './LibraryGrids.jsx';
 
 /* 收藏夹网格：DOM 与事件由组件拥有，controller 只 publish('fav', ...) 数据。 */
 export function GridFav() {
-  const data = useSlice('fav');
+  const view = useSlice('view');
+  const active = !view || view === 'fav';
+  const data = useSlice('fav', active);
   const A = window.biuActions;
   return (
     <div className="grid" id="grid-fav">

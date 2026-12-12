@@ -11,11 +11,11 @@ function harness(file) {
     assert.ok(a >= 0 && b > a, start);
     return source.slice(a, b);
   };
-  const calls = { dom: 0, words: 0, scrolls: [], desk: [], frames: [], analyser: 0, bars: 0 };
+  const calls = { dom: 0, words: 0, scrolls: [], desk: [], frames: [], analyser: 0, spectrum: [] };
   const classes = new Set();
   const document = { hidden: false, body: { dataset: { view: 'library' } } };
   const media = { currentTime: 2, paused: false, ended: false };
-  const lines = Array.from({ length: 3 }, () => ({ classList: { toggle() {} } }));
+  const lines = Array.from({ length: 3 }, (_, i) => ({ dataset: { li: String(i) }, classList: { toggle() {} } }));
   const events = {}, rafs = [], timers = new Map();
   let tid = 0;
   const view = {
@@ -35,7 +35,7 @@ function harness(file) {
       return { querySelectorAll: () => lines };
     },
     updateMonetLineWords: () => calls.words++, resetMonetLineWords() {},
-    renderLyricRail: () => { calls.rail = (calls.rail || 0) + 1; ctx.lyricRailRendered = true; },
+    renderLyricRail: () => { if (!ctx.lyricRailRendered) calls.rail = (calls.rail || 0) + 1; ctx.lyricRailRendered = true; },
     resolveMonetAccentRgb: () => [255, 255, 255],
     pushDeskLyric: (line) => calls.desk.push(line),
     scrollLyricTo: (index, immediate) => calls.scrolls.push({ index, immediate }),
@@ -50,9 +50,8 @@ function harness(file) {
     spectrumSettled: false, spectrumReady: true,
     spectrumAnalyser: { getByteFrequencyData() { calls.analyser++; } },
     spectrumData: new Uint8Array(256), spectrumLevels: new Float32Array(112), SPECTRUM_BARS: 112,
-    spectrumEls: Array.from({ length: 112 }, () => ({ style: {
-      set transform(v) { calls.bars++; }, set opacity(v) { calls.bars++; },
-    } })),
+    spectrumSignals: new Float64Array(112),
+    spectrumPainter: { draw(levels, signals) { calls.spectrum.push({ levels: Array.from(levels), signals: Array.from(signals) }); } },
   });
   vm.runInContext(
     extract('function lyricVisualsVisible()', '\n}') + '\n}\n' +
@@ -97,18 +96,26 @@ for (const file of ['renderer/app.js', 'web/src/legacy/controller.js']) {
     assert.equal(h.calls.scrolls.at(-1).index, 1);
   });
 
-  test(`${file}: hidden spectrum skips analyser/224 style writes, then resumes`, () => {
+  test(`${file}: hidden spectrum skips sampling and drawing; playback preserves the bar dynamics`, () => {
     const h = harness(file);
     h.ctx.renderSpectrum(100);
     assert.equal(h.calls.analyser, 0);
-    assert.equal(h.calls.bars, 0);
+    assert.equal(h.calls.spectrum.length, 0);
     h.document.body.dataset.view = 'playing'; h.ctx.renderSpectrum(200);
     assert.equal(h.calls.analyser, 1);
-    assert.equal(h.calls.bars, 224);
+    assert.equal(h.calls.spectrum.length, 1);
+    const frame = h.calls.spectrum[0];
+    for (let i = 0; i < 112; i++) {
+      const x = i / 111, time = h.media.currentTime;
+      const signal = Math.max(.05, .34 + .34*Math.sin(time*2.15+i*.31) + .18*Math.sin(time*4.6-i*.17))*.48;
+      const envelope = .34 + .66*Math.pow(Math.sin(Math.PI*x), .55);
+      assert.equal(frame.signals[i], signal);
+      assert.equal(frame.levels[i], Math.fround((.025 + signal*envelope*.96)*.38));
+    }
     h.ctx.videoOn = true; h.ctx.renderSpectrum(300);
-    assert.equal(h.calls.bars, 224);
+    assert.equal(h.calls.spectrum.length, 1);
     h.ctx.videoOn = false; h.document.hidden = true; h.ctx.renderSpectrum(400);
-    assert.equal(h.calls.bars, 224);
+    assert.equal(h.calls.spectrum.length, 1);
     assert.equal(h.calls.frames.length, 0, 'a single spectrum paint does not reschedule itself');
   });
 
@@ -147,6 +154,7 @@ for (const file of ['renderer/app.js', 'web/src/legacy/controller.js']) {
     const end = source.indexOf('function scrollLyricTo(', begin);
     const events = [];
     const rows = Array.from({ length: 9 }, (_, i) => ({
+      dataset: { li: String(i) },
       get offsetHeight() { events.push('read'); return 48 + i; },
       get scrollHeight() { events.push('read'); return 48 + i + (i === 3 ? 20 : 0); },
       classList: { toggle(name, value) { events.push('write'); this[name] = value; } },
@@ -158,7 +166,7 @@ for (const file of ['renderer/app.js', 'web/src/legacy/controller.js']) {
       get clientHeight() { events.push('read'); return 500; },
     };
     const ctx = vm.createContext({
-      $: () => box, lastLi: 4, LYRIC_VISIBLE_BEFORE: 2, LYRIC_VISIBLE_AFTER: 2,
+      $: () => box, lastLi: 4, lyrics: rows, renderLyricRail() {}, LYRIC_VISIBLE_BEFORE: 2, LYRIC_VISIBLE_AFTER: 2,
       matchMedia: () => ({ matches: false }),
       lyricLineTone: i => ({ scale: i === 4 ? 1 : .75, opacity: i === 4 ? 1 : .5, blur: 0, z: 0 }),
       setLyricStyle: (el, key, value) => { events.push('write'); el.values[key] = value; },

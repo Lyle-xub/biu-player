@@ -45,7 +45,7 @@ export default function VideoActionBar({ track, ...props }) {
 }
 
 function TrackActions({ track, onShowLyrics, onSplit, onFavoritePart, partLiked, active = true }) {
-  const { lyricSettings, updateLyricSettings } = usePlayer();
+  const { lyricSettings, updateLyricSettings } = usePlayer(['lyricSettings', 'updateLyricSettings']);
   const focused = useIsFocused();
   const [detail, setDetail] = useState(null);
   const [relation, setRelation] = useState(null);
@@ -125,6 +125,7 @@ function TrackActions({ track, onShowLyrics, onSplit, onFavoritePart, partLiked,
     if (!requireLogin()) return;
     run('like', async () => {
       await bili.likeVideo(aid, !liked);
+      if (!alive.current) return;
       setRelation((r) => ({ ...r, like: !liked }));
       addStat('like', liked ? -1 : 1);
     });
@@ -132,6 +133,7 @@ function TrackActions({ track, onShowLyrics, onSplit, onFavoritePart, partLiked,
   const doCoin = (n) => run('coin', async () => {
     if (!requireLogin()) return;
     await bili.coinVideo(aid, n);
+    if (!alive.current) return;
     setRelation((r) => ({ ...r, coin: coinCount + n }));
     addStat('coin', n);
     setSheet(null);
@@ -140,16 +142,22 @@ function TrackActions({ track, onShowLyrics, onSplit, onFavoritePart, partLiked,
   const [folders, setFolders] = useState(null);
   const loadFolders = () => run('folders', async () => {
     const list = await bili.favFoldersWithState(aid);
+    if (!alive.current) return;
     if (!list) throw new Error('请先在「我的」页登录 B 站账号');
     setFolders(list);
   });
   const toggleFolder = (folder) => run('favorite', async () => {
     const next = !folder.favored;
     await bili.favDeal(aid, next ? [folder.id] : [], next ? [] : [folder.id]);
-    const updated = folders.map((f) => f.id === folder.id ? { ...f, favored: next } : f);
-    const was = folders.some((f) => f.favored);
-    const now = updated.some((f) => f.favored);
-    setFolders(updated);
+    if (!alive.current) return;
+    let was = false, now = false;
+    setFolders((prev) => {
+      const list = prev || [];
+      was = list.some((f) => f.favored);
+      const updated = list.map((f) => f.id === folder.id ? { ...f, favored: next } : f);
+      now = updated.some((f) => f.favored);
+      return updated;
+    });
     setRelation((r) => ({ ...r, favorite: now }));
     if (was !== now) addStat('favorite', now ? 1 : -1);
   });
@@ -162,13 +170,15 @@ function TrackActions({ track, onShowLyrics, onSplit, onFavoritePart, partLiked,
     setDlInfo(null);
     const dir = FileSystem.documentDirectory + 'downloads/';
     const files = await FileSystem.readDirectoryAsync(dir).catch(() => []);
+    if (!alive.current) return;
     const latest = files.filter((name) => name.includes(`_${track.bvid}_${cid}_`) && /_\d+_\d+\.(mp4|flv)$/.test(name))
       .sort((a, b) => Number(b.match(/_(\d+)\.[^.]+$/)?.[1] || 0) - Number(a.match(/_(\d+)\.[^.]+$/)?.[1] || 0))[0];
     if (latest) {
       const uri = dir + encodeURIComponent(latest);
       setSavedFile(previous => previous?.uri === uri ? previous : { uri, label: latest });
     }
-    setDlInfo(await bili.videoDownloadInfo(track.bvid, cid));
+    const info = await bili.videoDownloadInfo(track.bvid, cid);
+    if (alive.current) setDlInfo(info);
   });
   const startDownload = (quality) => run('download', async () => {
     setSavedFile(null);
@@ -217,7 +227,8 @@ function TrackActions({ track, onShowLyrics, onSplit, onFavoritePart, partLiked,
   const [candidates, setCandidates] = useState(null);
   const searchLyrics = () => run('lyric-search', async () => {
     if (!query.trim()) throw new Error('请输入歌曲名或歌手');
-    setCandidates(await bili.searchSongCandidates(query.trim()));
+    const result = await bili.searchSongCandidates(query.trim());
+    if (alive.current) setCandidates(result);
   });
   const pickLyric = (match) => run('lyric-match', async () => {
     const lines = await bili.lyricForMatch(match);
@@ -332,7 +343,7 @@ function TrackActions({ track, onShowLyrics, onSplit, onFavoritePart, partLiked,
           <Text style={styles.dlLabel}>{(lyric.offset || 0).toFixed(1)}s</Text>
           {button('提前 0.1 秒', () => updateLyricSettings(track, { offset: Math.round(((lyric.offset || 0) + 0.1) * 10) / 10 }))}
         </View>
-        {button('恢复自动匹配与时间', () => updateLyricSettings(track, { match: null, lines: null, offset: 0 }))}
+        {button('恢复自动匹配与时间', () => updateLyricSettings(track, { match: undefined, lines: null, offset: 0 }))}
       </ScrollView> : null}
       {busy ? <ActivityIndicator color={colors.accent} style={{ marginVertical: 10 }} /> : null}
       {error ? <Text accessibilityRole="alert" style={styles.error}>{error}</Text> : null}

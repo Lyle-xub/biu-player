@@ -73,14 +73,16 @@ export function startLanReceiver({ tcp, scope, deviceId, getLibrary, applyLibrar
         // Serialize incoming writes; account-scoped stores also serialize local edits.
         const operation = writes.catch(() => {}).then(async () => {
           check(); if (socket.destroyed) return;
-          const before = await backgroundCompute('libraryNormalize', await getLibrary(scope)); check(); if (socket.destroyed) return;
-          const merged = await backgroundCompute('libraryReconcile', body.base || null, before, body.library);
-          const unchanged = await libraryRevision(before) === await libraryRevision(merged);
+          const { before, merged, unchanged, revision: mergedRevision } = await backgroundCompute('lanSyncMerge',
+            body.base || null, await getLibrary(scope), body.library);
           check(); if (socket.destroyed) return;
-          if (!unchanged) await applyLibrary(merged, before, scope);
-          check();
-          const result = await backgroundCompute('libraryNormalize', await getLibrary(scope)); check();
-          const revision = await libraryRevision(result); check();
+          let result = before, revision = mergedRevision;
+          if (!unchanged) {
+            await applyLibrary(merged, before, scope);
+            check();
+            const after = await snapshot(await getLibrary(scope)); check();
+            result = after.library; revision = after.revision;
+          }
           const receipt = { id: randomToken(), revision, message:
             `已同步 · ${result.likes.length} 首喜欢 · ${libraryCount(result)} 首音乐库 · ${result.playlists.length} 个歌单 · ${profileCount(result)} 份画像` };
           if (receipts.size >= 64) receipts.delete(receipts.keys().next().value);

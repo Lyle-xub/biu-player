@@ -16,7 +16,7 @@ import RemoteImage from './RemoteImage';
 const RING_RADIUS = 23;
 const RING_LENGTH = 2 * Math.PI * RING_RADIUS;
 
-function GlassBackground({ blurTarget }) {
+const GlassBackground = React.memo(function GlassBackground({ blurTarget }) {
   return (
     <View testID="mini-player-glass" pointerEvents="none" style={styles.glassClip}>
       <BlurView
@@ -36,13 +36,27 @@ function GlassBackground({ blurTarget }) {
       />
     </View>
   );
-}
+});
+
+const MiniProgressRing = React.memo(function MiniProgressRing() {
+  const { position, duration } = usePlaybackProgress();
+  const progress = Number.isFinite(duration) && duration > 0 && Number.isFinite(position)
+    ? Math.max(0, Math.min(1, position / duration)) : 0;
+  return (
+    <Svg width={50} height={50} style={StyleSheet.absoluteFill} pointerEvents="none">
+      <Circle cx={25} cy={25} r={RING_RADIUS} fill="none" stroke="rgba(255,255,255,0.12)" strokeWidth={2} />
+      <Circle cx={25} cy={25} r={RING_RADIUS} fill="none" stroke={colors.accent} strokeWidth={2}
+        strokeLinecap="round" strokeDasharray={[RING_LENGTH, RING_LENGTH]}
+        strokeDashoffset={RING_LENGTH * (1 - progress)} opacity={progress > 0 ? 1 : 0}
+        rotation={-90} origin="25,25" />
+    </Svg>
+  );
+});
 
 export default function MiniBar({ blurTarget, hasBottomTabs = true, visible = true }) {
   const insets = useSafeAreaInsets();
   const navigation = useNavigation();
   const { current, isLive, playing, buffering, togglePlay, next } = usePlayer(['current', 'isLive', 'playing', 'buffering', 'togglePlay', 'next']);
-  const { position, duration } = usePlaybackProgress();
   const [queueOpen, setQueueOpen] = useState(false);
   const lift = useRef(new Animated.Value(hasBottomTabs ? 1 : 0)).current;
   const reveal = useRef(new Animated.Value(visible ? 1 : 0)).current;
@@ -71,9 +85,6 @@ export default function MiniBar({ blurTarget, hasBottomTabs = true, visible = tr
   const revealY = useMemo(() => reveal.interpolate({ inputRange: [0, 1], outputRange: [16, 0] }), [reveal]);
   if (!current) return null;
 
-  const progress = !isLive && Number.isFinite(duration) && duration > 0 && Number.isFinite(position)
-    ? Math.max(0, Math.min(1, position / duration)) : 0;
-
   return (
     <>
       <Animated.View pointerEvents={visible ? 'auto' : 'none'} style={[styles.bar, {
@@ -90,13 +101,7 @@ export default function MiniBar({ blurTarget, hasBottomTabs = true, visible = tr
               fallback={<View style={[StyleSheet.absoluteFill, styles.coverFallback]}>
                 <IconNote size={17} color={colors.accent} />
               </View>} />
-            {!isLive && <Svg width={50} height={50} style={StyleSheet.absoluteFill} pointerEvents="none">
-              <Circle cx={25} cy={25} r={RING_RADIUS} fill="none" stroke="rgba(255,255,255,0.12)" strokeWidth={2} />
-              <Circle cx={25} cy={25} r={RING_RADIUS} fill="none" stroke={colors.accent} strokeWidth={2}
-                strokeLinecap="round" strokeDasharray={[RING_LENGTH, RING_LENGTH]}
-                strokeDashoffset={RING_LENGTH * (1 - progress)} opacity={progress > 0 ? 1 : 0}
-                rotation={-90} origin="25,25" />
-            </Svg>}
+            {!isLive && <MiniProgressRing />}
           </View>
           <View style={styles.info}>
             <View style={styles.titleRow}>

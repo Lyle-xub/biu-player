@@ -66,13 +66,44 @@ function recommendationToTrack(item, detail) {
   };
 }
 
+function parseJsonBody(body, fallback = '接口返回解析失败') {
+  try { return JSON.parse(body); } catch { throw new Error(fallback); }
+}
+
 async function jget(url, opts) {
   const r = await client.get(url, opts);
-  if (r.status !== 200) throw new Error(r.status === -1 ? (r.body || '网络请求失败') : ('HTTP ' + r.status));
+  if (r.status !== 200) {
+    throw Object.assign(new Error(r.status === -1 ? (r.body || '网络请求失败') : ('HTTP ' + r.status)), { status: r.status });
+  }
   let d;
   try { d = JSON.parse(r.body); } catch (e) { throw new Error('接口返回解析失败'); }
   if (d.code !== 0) throw Object.assign(new Error(d.message || ('code ' + d.code)), { code: d.code });
   return d.data;
+}
+
+function cdnPriority(url) {
+  const m = /^https:\/\/([^/:?#]+)/i.exec(url);
+  const host = m ? m[1].toLowerCase() : '';
+  if (!host) return 4;
+  if (host.includes('akamaized.net') || host.includes('mirrorakam')) return 3;
+  if (host === 'bilivideo.com' || host.endsWith('.bilivideo.com') || host === 'bilivideo.cn' || host.endsWith('.bilivideo.cn')) return 0;
+  if (host === 'acgvideo.com' || host.endsWith('.acgvideo.com')) return 1;
+  return 2;
+}
+
+function pickStreamUrl(item) {
+  const values = [item?.baseUrl, item?.base_url, item?.url, ...(item?.backupUrl || item?.backup_url || [])];
+  const seen = new Set();
+  const list = [];
+  for (const value of values) {
+    if (typeof value !== 'string') continue;
+    const url = value.replace(/^\/\//, 'https://').replace(/^http:/i, 'https:');
+    if (!/^https:\/\/[^\s/]+(?:[/:?#]|$)/.test(url) || seen.has(url)) continue;
+    seen.add(url);
+    list.push({ url, prio: cdnPriority(url), idx: list.length });
+  }
+  list.sort((a, b) => a.prio - b.prio || a.idx - b.idx);
+  return list[0]?.url || null;
 }
 
 /* ---------- 接口 ---------- */
@@ -288,12 +319,22 @@ export async function searchUps(keyword, page = 1) {
   return { list, numPages: data.numPages || 1 };
 }
 
-// 视频详情：cid / aid / pic / owner / pages / stat
+// 视频详情：cid / aid / pic / owner / pages / stat（412/429 风控时回退 pagelist 保证 cid 解析）
 export async function view(bvid) {
-  return jget('https://api.bilibili.com/x/web-interface/view?bvid=' + encodeURIComponent(bvid));
+  try {
+    return await jget('https://api.bilibili.com/x/web-interface/view?bvid=' + encodeURIComponent(bvid));
+  } catch (err) {
+    if (err && (err.status === 412 || err.status === 429)) {
+      const pages = await jget('https://api.bilibili.com/x/player/pagelist?bvid=' + encodeURIComponent(bvid)).catch(() => null);
+      if (Array.isArray(pages) && pages[0]?.cid) {
+        return { bvid, cid: pages[0].cid, duration: pages[0].duration || 0, pages };
+      }
+    }
+    throw err;
+  }
 }
 
-// 播放地址：优先 dash 音频，退化 durl
+// 播放地址：优先 dash 音频，退化 durl（优先 bilivideo 镜像，Akamai 置后）
 // quality: 0 标准(最低码率) 1 高品(最高码率) 2 无损(优先 flac，需登录/大会员)
 export async function playUrl(bvid, cid, quality = 1) {
   const q = `bvid=${encodeURIComponent(bvid)}&cid=${cid}&fnval=16&fourk=1`;
@@ -310,16 +351,21 @@ export async function playUrl(bvid, cid, quality = 1) {
   const dash = data.dash;
   if (dash) {
     if (quality >= 2 && dash.flac && dash.flac.audio && dash.flac.display !== false) {
-      const f = dash.flac.audio;
-      return f.baseUrl || f.base_url;
+      const url = pickStreamUrl(dash.flac.audio);
+      if (url) return url;
     }
     if (dash.audio && dash.audio.length) {
-      const audios = [...dash.audio].sort((a, b) => (b.bandwidth || 0) - (a.bandwidth || 0));
-      const pick = quality === 0 ? audios[audios.length - 1] : audios[0];
-      return pick.baseUrl || pick.base_url;
+      const audios = [...dash.audio].filter((item) => pickStreamUrl(item)).sort((a, b) => (b.bandwidth || 0) - (a.bandwidth || 0));
+      if (audios.length) {
+        const pick = quality === 0 ? audios[audios.length - 1] : audios[0];
+        return pickStreamUrl(pick);
+      }
     }
   }
-  if (data.durl && data.durl.length) return data.durl[0].url;
+  if (data.durl && data.durl.length) {
+    const url = pickStreamUrl(data.durl[0]);
+    if (url) return url;
+  }
   throw new Error('无可用播放地址');
 }
 
@@ -369,7 +415,7 @@ export async function upVideos(mid, page = 1, ps = 30) {
       break;
     } catch (e) {
       lastErr = e;
-      await new Promise((r) => setTimeout(r, 800 * (attempt + 1))); // eslint-disable-line no-await-in-loop
+      if (attempt < 2) await new Promise((r) => setTimeout(r, 800 * (attempt + 1))); // eslint-disable-line no-await-in-loop
     }
   }
   if (!data) throw lastErr;
@@ -409,7 +455,7 @@ export async function likeVideo(aid, like) {
   if (!aid) throw new Error('缺少稿件 aid');
   const r = await client.post('https://api.bilibili.com/x/web-interface/archive/like', { aid, like: like ? 1 : 3 });
   if (r.status !== 200) throw new Error(r.status === -1 ? (r.body || '网络请求失败') : ('HTTP ' + r.status));
-  const d = JSON.parse(r.body);
+  const d = parseJsonBody(r.body);
   if (d.code !== 0) throw new Error(d.code === -101 ? '请先登录 B 站账号' : (d.message || ('code ' + d.code)));
   return true;
 }
@@ -419,7 +465,7 @@ export async function coinVideo(aid, n = 1) {
   if (!aid) throw new Error('缺少稿件 aid');
   const r = await client.post('https://api.bilibili.com/x/web-interface/coin/add', { aid, multiply: n, select_like: 0 });
   if (r.status !== 200) throw new Error(r.status === -1 ? (r.body || '网络请求失败') : ('HTTP ' + r.status));
-  const d = JSON.parse(r.body);
+  const d = parseJsonBody(r.body);
   if (d.code !== 0) throw new Error(d.code === -101 ? '请先登录 B 站账号' : (d.message || ('code ' + d.code)));
   return true;
 }
@@ -427,7 +473,7 @@ export async function coinVideo(aid, n = 1) {
 // 我创建的收藏夹 + 当前稿件在各夹中的收藏状态（fav_state）；未登录返回 null
 export async function favFoldersWithState(aid) {
   if (!aid) return null;
-  const auth = await client.authStatus();
+  const auth = await client.authStatus({ force: false });
   if (!auth || !auth.isLogin) return null;
   const data = await jget(
     `https://api.bilibili.com/x/v3/fav/folder/created/list-all?up_mid=${auth.mid}&type=2&rid=${aid}`);
@@ -447,7 +493,7 @@ export async function favDeal(aid, addIds = [], delIds = []) {
     platform: 'web',
   });
   if (r.status !== 200) throw new Error(r.status === -1 ? (r.body || '网络请求失败') : ('HTTP ' + r.status));
-  const d = JSON.parse(r.body);
+  const d = parseJsonBody(r.body);
   if (d.code !== 0) throw new Error(d.code === -101 ? '请先登录 B 站账号' : (d.message || ('code ' + d.code)));
   invalidateFavoriteLists();
   return true;
@@ -581,7 +627,7 @@ const favoriteLists = new Map();
 const favoriteListKey = mid => `biu.favorite-folders@${mid}`;
 const favoriteEntry = mid => {
   const scope = String(mid);
-  if (!favoriteLists.has(scope)) favoriteLists.set(scope, { folders: null, at: 0, pending: null });
+  if (!favoriteLists.has(scope)) favoriteLists.set(scope, { folders: null, at: 0, version: 0, pending: null });
   return favoriteLists.get(scope);
 };
 export async function cachedFavFolders(mid) {
@@ -596,13 +642,14 @@ export async function cachedFavFolders(mid) {
 }
 function invalidateFavoriteLists() {
   // Keep cached rows visible, but the next focus must validate counts/titles.
-  for (const entry of favoriteLists.values()) entry.at = 0;
+  for (const entry of favoriteLists.values()) { entry.at = 0; entry.version += 1; }
 }
 export async function favFolders(mid, { force = false } = {}) {
   if (!mid) throw new Error('缺少用户 mid');
   const entry = favoriteEntry(mid);
   if (entry.pending) return entry.pending;
   if (!force && entry.folders && Date.now() - entry.at < 30000) return entry.folders;
+  const version = entry.version;
   entry.pending = (async () => {
     const data = await jget(`https://api.bilibili.com/x/v3/fav/folder/created/list-all?up_mid=${encodeURIComponent(mid)}`,
       { timeout: 10000, retry: false });
@@ -613,7 +660,8 @@ export async function favFolders(mid, { force = false } = {}) {
       id: f.id, title: f.title, count: f.media_count || 0,
       intro: f.intro || '', pic: f.cover ? absImg(f.cover) : null,
     }));
-    entry.folders = folders; entry.at = Date.now();
+    entry.folders = folders;
+    if (entry.version === version) entry.at = Date.now();
     // Cache persistence is best effort and never delays the visible list.
     AsyncStorage.setItem(favoriteListKey(mid), JSON.stringify(folders)).catch(() => {});
     return folders;
@@ -633,7 +681,7 @@ export async function favFolderEdit(mediaId, title, intro) {
     media_id: mediaId, title: title.trim(), intro: String(intro || '').trim(),
   });
   if (r.status !== 200) throw new Error('收藏夹保存失败：HTTP ' + r.status);
-  const data = JSON.parse(r.body);
+  const data = parseJsonBody(r.body, '收藏夹保存响应解析失败');
   if (data.code !== 0) throw new Error(data.message || '收藏夹保存失败');
   invalidateFavoriteLists();
   return true;
@@ -717,18 +765,22 @@ export function parseLrc(lrc) {
     });
   });
   out.sort((a, b) => a.from - b.from);
-  return out.map((l, i) => ({
-    from: l.from,
-    to: i + 1 < out.length ? out[i + 1].from : l.from + 6,
-    text: l.text,
-  }));
+  return out.map((l, i) => {
+    let next = i + 1;
+    while (next < out.length && out[next].from <= l.from) next++;
+    return {
+      from: l.from,
+      to: next < out.length ? out[next].from : l.from + 6,
+      text: l.text,
+    };
+  });
 }
 
 // base64(utf-8) 解码：Hermes 有 atob/TextDecoder，缺失时纯 JS 兜底（QQ 歌词体用）
 function b64ToUtf8(b64) {
   let bin;
   if (typeof atob === 'function') {
-    bin = atob(b64);
+    bin = atob(String(b64).replace(/\s+/g, ''));
   } else {
     const CHARS = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/=';
     let str = '';
@@ -927,5 +979,5 @@ async function progressiveVideoInfo(bvid, cid, quality) {
 
 export async function videoUrl(bvid, cid, quality) {
   const info = await progressiveVideoInfo(bvid, cid, quality);
-  return info.durl[0].url;
+  return pickStreamUrl(info.durl[0]) || info.durl[0].url;
 }

@@ -28,11 +28,14 @@ const emptyTracks = [];
  * plTitleEdit/plDescEdit 的 value 回填 / focus / keydown 仍由 controller 经 $() 管理，
  * 显隐（hidden）与 editing class 由组件按 slice.editing 渲染。 */
 export default function PlaylistView() {
-  const pl = useSlice('playlist');
+  const view = useSlice('view');
+  const active = !view || view === 'playlist';
+  const pl = useSlice('playlist', active);
   const editing = !!(pl && pl.editing);
   const A = window.biuActions;
   const collection = !!(pl && (pl.isLikes || pl.isMusicLibrary));
   const collectionKey = pl && (pl.isLikes ? 'likes' : pl.isMusicLibrary ? 'library' : 'other');
+  const playlistResetKey = pl ? (pl.customId ? `c:${pl.customId}` : pl.favId ? `f:${pl.favId}` : collectionKey + ':' + (pl.title || '')) : '';
   const [query, setQuery] = useState('');
   const deferredQuery = useDeferredValue(query);
   const [sort, setSort] = useState('added-desc');
@@ -151,6 +154,8 @@ export default function PlaylistView() {
           current={pl ? pl.current : null}
           editable={!!(pl && pl.editable)}
           editing={editing && !!pl?.customId}
+          active={active}
+          resetKey={playlistResetKey}
           listHint={deferredQuery && !visibleTracks.length ? '没有找到匹配的歌曲' : (pl ? pl.listHint : null)}
           onPlay={(i) => A.setQueue(visibleTracks, pl.title || '', i)}
           onDelete={(i) => A.plDeleteTrack(i)} />

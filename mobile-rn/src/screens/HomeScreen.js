@@ -68,6 +68,7 @@ export default function HomeScreen({ navigation }) {
     let timedOut = false;
     const interrupted = new Promise((_, reject) => controller.signal.addEventListener('abort', () =>
       reject(new Error(timedOut ? '首页推荐请求超时，请重试' : '推荐请求已取消')), { once: true }));
+    interrupted.catch(() => {});
     const wait = (promise) => Promise.race([promise, interrupted]);
     const deadline = setTimeout(() => { timedOut = true; controller.abort(); }, 18000);
     const finishUpdatePause = m === 'recommend' ? beginRecommendation() : null;
@@ -117,6 +118,7 @@ export default function HomeScreen({ navigation }) {
         controller.signal.addEventListener('abort', cancelPages, { once: true });
         const cancelledPages = new Promise((_, reject) => pages.signal.addEventListener('abort', () =>
           reject(new Error('推荐补页已结束')), { once: true }));
+        cancelledPages.catch(() => {});
         const append = (items) => {
           if (token !== requestRef.current || controller.signal.aborted || pages.signal.aborted) return;
           for (const track of items) {
@@ -261,6 +263,10 @@ export default function HomeScreen({ navigation }) {
     load(false, 'recommend');
   }, [recommendMode, accountKey, recommendationManager, selection]); // eslint-disable-line react-hooks/exhaustive-deps
 
+  useEffect(() => {
+    if (mode === 'likes') setTracks(likes);
+  }, [mode, likes]);
+
   const switchMode = (m) => {
     setMode(m);
     setTracks([]);
@@ -269,12 +275,14 @@ export default function HomeScreen({ navigation }) {
     load(false, m);
   };
 
-  const { bannerTracks, waterfall } = useMemo(() => {
+  const { bannerTracks, waterfall, trackIndex } = useMemo(() => {
     const bannerTracks = mode === 'recommend' ? tracks.slice(0, bannerCount(tracks)) : [];
     const bannerIds = new Set(bannerTracks.map((track) => track.bvid));
     // 按视频标识排除轮播内容，刷新和分页时保持两处推荐互不重复。
     const feed = tracks.filter((track) => !bannerIds.has(track.bvid));
-    return { bannerTracks, waterfall: feed };
+    const idxMap = new Map();
+    for (let i = 0; i < tracks.length; i++) idxMap.set(tracks[i], i);
+    return { bannerTracks, waterfall: feed, trackIndex: idxMap };
   }, [tracks, mode]);
 
   const chips = [
@@ -324,7 +332,7 @@ export default function HomeScreen({ navigation }) {
         renderItem={({ item: track }) => (
           <View style={styles.masonryItem}>
             <TrackCard track={track}
-              onPress={() => playQueue(tracks, tracks.indexOf(track))}
+              onPress={() => playQueue(tracks, trackIndex.get(track) ?? 0)}
               onPressUp={canOpenTrackUp(track) ? () => openUp(track) : undefined}
             />
           </View>

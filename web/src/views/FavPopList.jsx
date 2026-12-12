@@ -6,7 +6,8 @@ import { useSlice } from '../store.js';
 export function FavPopList() {
   const data = useSlice('favpop');
   const part = useSlice('videoParts')?.part;
-  const liked = useSlice('npActions')?.liked;
+  useSlice('likes');
+  const liked = !!(part && window.biuActions?.isLiked?.(part));
   const state = data ? data.state : 'loading';
   return (
     <div className="fav-pop-list" id="favPopList">

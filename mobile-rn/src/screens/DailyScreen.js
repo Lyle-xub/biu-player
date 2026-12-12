@@ -13,7 +13,9 @@ import { createPlaylist } from '../store/playlists';
 import { canOpenTrackUp, openTrackUp } from '../player/openTrackUp';
 
 export function DailyCard({ navigation }) {
-  const { recommendationManager: manager, recommendationProfile: state, libraryReady } = usePlayer();
+  const { recommendationManager: manager, recommendationProfile: state, libraryReady } = usePlayer(
+    ['recommendationManager', 'recommendationProfile', 'libraryReady'],
+  );
   useEffect(() => {
     if (!libraryReady) return undefined;
     const controller = new AbortController();
@@ -35,7 +37,9 @@ function Cover({ profileId = 'auto', small = false }) {
     <Text style={[styles.date, small && { fontSize: 40 }]}>{dayKey().slice(-2)}</Text></View>;
 }
 export default function DailyScreen({ navigation }) {
-  const { recommendationManager: manager, recommendationProfile: state, playQueue, current, libraryReady, resolveTrackUp } = usePlayer();
+  const { recommendationManager: manager, recommendationProfile: state, playQueue, current, libraryReady, resolveTrackUp } = usePlayer(
+    ['recommendationManager', 'recommendationProfile', 'playQueue', 'current', 'libraryReady', 'resolveTrackUp'],
+  );
   const entry = dailyCurrent(state.daily), tracks = entry?.tracks || [];
   const insets = useSafeAreaInsets();
   const [selected, setSelected] = useState(null), [message, setMessage] = useState(''), [saving, setSaving] = useState(false);

@@ -9,7 +9,10 @@ class Media extends EventTarget {
   play() { this.plays++; this.paused = false; this.dispatchEvent(new Event('play')); return Promise.resolve(); }
   pause() { this.paused = true; this.dispatchEvent(new Event('pause')); }
   load() {}
-  removeAttribute(name) { if (name === 'src') this.src = ''; }
+  removeAttribute(name) {
+    if (name === 'src') this.src = '';
+    else if (name.startsWith('data-')) delete this.dataset[name.slice(5)];
+  }
 }
 const deferred = () => { let resolve; const promise = new Promise(r => { resolve = r; }); return { promise, resolve }; };
 function harness(separate = false) {
@@ -124,4 +127,166 @@ for (const file of ['renderer/app.js', 'web/src/legacy/controller.js']) {
     await context.playTrack(track, { recover: true, forceAudioRefresh: true, startTime: 95, keepView: true, cancelled: () => true });
     assert.equal(audio.plays, 1, 'cancelled loading cannot restart the old song');
   });
+
+  test(`${file}: switching to a failing track stops and clears previous audio and refreshes stale cid`, async () => {
+    const source = fs.readFileSync(file, 'utf8');
+    const block = source.slice(source.indexOf('async function playTrack(t, options = {})'), source.indexOf('// 电台直播：HLS 流'));
+    const audio = new Media(), video = new Media(), liveVideo = new Media();
+    audio.src = 'https://cdn.test/songA';
+    audio.paused = false;
+    audio.dataset = { bvid: 'BVA:100', quality: '1' };
+    const hints = [];
+    const trackB = { bvid: 'BVB', cid: 999, aid: 2, title: 'Song B', up: 'UP' };
+    const noop = () => {}, element = { style: {}, dataset: {} };
+    let playAttempts = 0;
+    const context = { audio, video, liveVideo, state: { current: { bvid: 'BVA', cid: 100 } }, settings: { quality: 1 },
+      videoModeOn: () => false, videoLoadToken: 0, audioLoadToken: 0,
+      recommendationProfiles: { startListening: noop }, recordHistory: noop,
+      pendingPlaybackStart: null, videoPreparePromise: null, videoPrepareKey: '', videoQualityOptions: [], videoQualityOptionsKey: '', lastLi: 5,
+      $: () => element, fmt: String, segmentRange: () => null,
+      setLyricHint: (msg) => hints.push(msg),
+      api: {
+        hasBridge: true, media: url => url,
+        view: async () => { throw new Error('offline'); },
+        playUrl: async (_bvid, cid) => {
+          playAttempts++;
+          if (cid === 999) throw new Error('stale cid');
+          return 'https://cdn.test/songB-fresh';
+        },
+      },
+      BiuPlaybackSession: require('../renderer/playback-session'), withTimeout: promise => promise,
+      waitForPlaybackMetadata: async () => {}, resolveSourceTrack: async () => ({}),
+      patchSlice: noop, requestAnimationFrame: noop, console: { error: noop }, toast: noop, playbackRecovery: { reset: noop },
+    };
+    for (const name of ['syncPlayingHeaderLayout', 'fillPlayingAttribution', 'syncToggleIcon', 'stopLiveDanmaku', 'setLiveTheater',
+      'destroyHls', 'fillPlayingBase', 'pushDeskLyric', 'resetFavState', 'savePlaybackSession', 'syncFavState', 'fillPlayingDetail',
+      'syncProgress', 'applyArtColors', 'loadComments', 'loadLyrics', 'scheduleVideoWarmup', 'go']) context[name] = noop;
+    vm.createContext(context); vm.runInContext(block, context);
+    // 1. Failing switch must immediately stop and clear Song A's audio and stale lyrics
+    await context.playTrack(trackB, { keepView: true });
+    assert.equal(audio.paused, true);
+    assert.equal(audio.src, '');
+    assert.equal(audio.dataset.bvid, undefined);
+    assert.equal(hints[0], '歌词加载中…');
+    // 2. When view returns a fresh cid, stale cid self-heals and loads Song B
+    context.api.view = async () => ({ cid: 2002, aid: 2 });
+    await context.playTrack(trackB, { keepView: true });
+    assert.equal(trackB.cid, 2002);
+    assert.equal(audio.src, 'https://cdn.test/songB-fresh');
+    assert.equal(audio.dataset.bvid, 'BVB:2002');
+    assert.equal(audio.plays, 1);
+    assert.equal(playAttempts, 3);
+  });
+
+  test(`${file}: falls back across candidate CDN audio URLs and auto-skips -404 unavailable tracks on automatic next`, async () => {
+    const source = fs.readFileSync(file, 'utf8');
+    const block = source.slice(source.indexOf('async function playTrack(t, options = {})'), source.indexOf('// 电台直播：HLS 流'));
+    const audio = new Media(), video = new Media(), liveVideo = new Media();
+    const tried = [], hints = [], skipped = [], toasts = [];
+    audio.play = function () {
+      tried.push(this.src);
+      if (this.src.includes('bad-cdn')) return Promise.reject(new Error('NotSupportedError'));
+      this.plays++;
+      this.paused = false;
+      this.dispatchEvent(new Event('play'));
+      return Promise.resolve();
+    };
+    const trackOk = { bvid: 'BVok', cid: 11, aid: 11, title: 'Working Song', up: 'UP' };
+    const trackGone = { bvid: 'BVgone', title: 'Deleted Song', up: 'UP' };
+    const noop = () => {}, element = { style: {}, dataset: {} };
+    const context = {
+      audio, video, liveVideo,
+      state: { current: null, queue: [trackGone, trackOk], qi: 0 },
+      settings: { quality: 1 },
+      videoModeOn: () => false, videoLoadToken: 0, audioLoadToken: 0, audioLoadingRequest: 0,
+      recommendationProfiles: { startListening: noop }, recordHistory: noop,
+      pendingPlaybackStart: null, videoPreparePromise: null, videoPrepareKey: '',
+      videoQualityOptions: [], videoQualityOptionsKey: '', lastLi: -1,
+      $: () => element, fmt: String, segmentRange: () => null,
+      setLyricHint: (msg) => hints.push(msg), setHotCommentText: noop,
+      next: (auto, skipCount) => skipped.push({ auto, skipCount }),
+      api: {
+        hasBridge: true, media: url => url,
+        view: async (bvid) => {
+          if (bvid === 'BVgone') throw Object.assign(new Error('啥都木有'), { code: -404 });
+          return { cid: 11, aid: 11 };
+        },
+        playUrls: async () => ['https://bad-cdn.example/a.m4s', 'https://good-cdn.example/a.m4s'],
+        playUrl: async () => 'https://good-cdn.example/a.m4s',
+      },
+      BiuPlaybackSession: require('../renderer/playback-session'), withTimeout: promise => promise,
+      waitForPlaybackMetadata: async () => {}, resolveSourceTrack: async () => ({}),
+      patchSlice: noop, requestAnimationFrame: noop, console: { error: noop },
+      toast: (msg) => toasts.push(msg), playbackRecovery: { reset: noop },
+    };
+    for (const name of ['syncPlayingHeaderLayout', 'fillPlayingAttribution', 'syncToggleIcon', 'stopLiveDanmaku', 'setLiveTheater',
+      'destroyHls', 'fillPlayingBase', 'pushDeskLyric', 'resetFavState', 'savePlaybackSession', 'syncFavState', 'fillPlayingDetail',
+      'syncProgress', 'applyArtColors', 'loadComments', 'loadLyrics', 'scheduleVideoWarmup', 'go']) context[name] = noop;
+    vm.createContext(context); vm.runInContext(block, context);
+    // 1. Primary CDN fails -> automatically falls back to backup CDN and plays
+    await context.playTrack(trackOk, { keepView: true });
+    assert.deepEqual(tried, ['https://bad-cdn.example/a.m4s', 'https://good-cdn.example/a.m4s']);
+    assert.equal(audio.src, 'https://good-cdn.example/a.m4s');
+    assert.equal(audio.paused, false);
+    assert.equal(context.audioLoadingRequest, 0);
+    // 2. Unavailable (-404 啥都木有) track during automatic advance clears stuck hint and auto-skips
+    hints.length = 0;
+    await context.playTrack(trackGone, { automatic: true, keepView: true });
+    assert.equal(hints[hints.length - 1], '该视频已失效或暂不可播放');
+    assert.deepEqual(skipped, [{ auto: true, skipCount: 1 }]);
+    // 3. Manual click of unavailable track shows friendly message and does not auto-skip
+    skipped.length = 0; toasts.length = 0;
+    await context.playTrack(trackGone, { automatic: false, keepView: true });
+    assert.equal(skipped.length, 0);
+    assert.match(toasts[0], /啥都木有/);
+    // 4. Silent startup restore of unavailable (-404 啥都木有) track emits NO toast and silently advances to next valid track
+    skipped.length = 0; toasts.length = 0;
+    context.state.queue = [trackGone, trackOk];
+    context.state.qi = 0;
+    await context.playTrack(trackGone, { autoplay: false, startTime: 10, videoMode: false, keepView: true });
+    assert.equal(toasts.length, 0, 'startup restore must never show a -404 toast');
+    assert.equal(context.state.current, trackOk);
+    assert.equal(context.state.qi, 1);
+    assert.equal(audio.paused, true);
+    // 5. Silent startup restore when the sole saved track is unavailable clears state.current quietly
+    toasts.length = 0;
+    context.state.queue = [trackGone];
+    context.state.qi = 0;
+    await context.playTrack(trackGone, { autoplay: false, startTime: 5, videoMode: false, keepView: true });
+    assert.equal(toasts.length, 0, 'single dead track on startup must stay quiet');
+    assert.equal(context.state.current, null);
+    assert.equal(context.state.qi, -1);
+  });
+
+  test(`${file}: waitForDecodedVideoFrame succeeds when video is hidden and requestVideoFrameCallback is throttled`, async () => {
+    const source = fs.readFileSync(file, 'utf8');
+    const block = source.slice(source.indexOf('async function waitForDecodedVideoFrame('), source.indexOf('function resetDanmaku('));
+    const video = new Media();
+    video.videoWidth = 853;
+    video.videoHeight = 480;
+    video.readyState = 4;
+    let frames = 0;
+    video.getVideoPlaybackQuality = () => ({ totalVideoFrames: frames });
+    video.requestVideoFrameCallback = () => {}; // never fires while visibility:hidden / occluded
+    const context = { video, setTimeout, clearTimeout, setInterval, clearInterval, requestAnimationFrame: (fn) => setTimeout(fn, 0) };
+    vm.createContext(context);
+    vm.runInContext(block, context);
+    setTimeout(() => { frames = 4; }, 20);
+    assert.equal(await context.waitForDecodedVideoFrame(400), true);
+    video.error = { code: 3 };
+    assert.equal(await context.waitForDecodedVideoFrame(200), false);
+  });
 }
+
+test('playback recovery reloads instead of playing a mismatched or empty media source', async () => {
+  const h = harness();
+  h.audio.dataset.bvid = 'OLD:99';
+  await h.manager.resume();
+  assert.equal(h.calls.length, 1);
+  assert.equal(h.audio.plays, 0, 'cannot resume previous song audio under a new track');
+  const h2 = harness();
+  h2.audio.src = '';
+  await h2.manager.resume();
+  assert.equal(h2.calls.length, 1);
+  assert.equal(h2.audio.plays, 0);
+});

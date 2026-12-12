@@ -22,11 +22,18 @@
       media.addEventListener('timeupdate', () => {
         if (!media.error && Number.isFinite(media.currentTime)) sample.position = media.currentTime;
       });
-      media.addEventListener('play', () => { sample.wanted = true; });
+      media.addEventListener('seeked', () => {
+        if (!media.error && Number.isFinite(media.currentTime)) {
+          sample.position = media.currentTime;
+          if (!pending) { failedPosition = null; refreshFailed = false; }
+        }
+      });
+      media.addEventListener('play', () => { sample.wanted = true; sample.pausedAt = null; });
+      media.addEventListener('playing', () => { attempted = false; });
       media.addEventListener('pause', () => {
         if (!media.error) { sample.wanted = false; sample.pausedAt = now(); }
       });
-      media.addEventListener('emptied', () => { sample.position = 0; sample.wanted = false; });
+      media.addEventListener('emptied', () => { sample.position = 0; sample.wanted = false; sample.pausedAt = now(); });
     }
     function cancel() {
       generation++;
@@ -39,8 +46,12 @@
       changed(false);
     }
     function reset() { cancel(); attempted = false; refreshFailed = false; failedPosition = null; }
-    function stale(media) {
-      return !!media.error || expired(media.currentSrc || media.src, now())
+    function stale(media, track) {
+      const src = media.currentSrc || media.src;
+      if (!src) return true;
+      const loadedBvid = media.dataset?.bvid;
+      if (loadedBvid && track?.bvid && loadedBvid !== `${track.bvid}:${track.cid}` && loadedBvid !== track.bvid) return true;
+      return !!media.error || expired(src, now())
         || now() - (samples.get(media)?.pausedAt ?? now()) >= 5 * 60 * 1000;
     }
     function resume(force = false) {
@@ -67,7 +78,7 @@
           if (valid()) { refreshFailed = false; failedPosition = null; }
         };
         if (!valid()) return;
-        if (force || refreshFailed || stale(state.media) || stale(state.sound)) return reload();
+        if (force || refreshFailed || stale(state.media, state.track) || stale(state.sound, state.track)) return reload();
         try {
           if (state.sound !== state.media) state.media.currentTime = state.sound.currentTime;
           let timer;
@@ -91,7 +102,7 @@
     function handleError(media) {
       const state = read();
       if (!state?.track || state.track.isLive || (media !== state.media && media !== state.sound)) return;
-      if (pending || !samples.get(state.media)?.wanted) return;
+      if (pending || !(samples.get(state.media)?.wanted || samples.get(state.sound)?.wanted)) return;
       if (attempted) { report(new Error('媒体连接失败，请检查网络后点击播放重试')); return; }
       void resume(true);
     }

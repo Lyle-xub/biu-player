@@ -387,14 +387,18 @@ MV|mv|音乐视频|music video|官方mv|official mv
 `),
   ];
   const generic = new Set(`音乐 视频 歌曲 听歌 听音乐 听曲 听听歌 听歌向 听歌日常 听歌分享 听歌打卡 每日听歌 一起听歌 一起听音乐 沉浸式听歌 随机听歌 随便听听 歌荒 拯救歌荒 告别歌荒 歌荒必听 日推 日推歌曲 日推音乐 日推歌单 日推好歌 日推宝藏歌曲 今日推荐 今日歌曲 今日音乐 今日分享 今日份音乐 每日推荐 每日推歌 每日歌曲 每日音乐 每日分享 每日一歌 每日一曲 每日好歌 每天一首歌 每天一首好歌 每天一首音乐 一天一首歌 一日一曲 好歌 好听 好听的歌 好听到爆 好听到单曲循环 耐听 悦耳 必听 百听不厌 百听不腻 听不腻 越听越好听 神曲 神仙歌曲 神仙音乐 宝藏 宝藏音乐 宝藏歌曲 宝藏歌单 小众 小众音乐 小众歌曲 冷门 冷门音乐 冷门歌曲 热门 热门音乐 热门歌曲 热歌 爆火 全网爆火 火爆全网 抖音热歌 网络热歌 网络神曲 网红歌曲 经典 经典歌曲 经典音乐 经典金曲 金曲 必收 收藏 私藏 珍藏 私人 自用 安利 推荐 分享 music song songs video videos recommendation recommendations recommended daily dailyrecommendation playlistrecommendation musicrecommendation fyp foryou viral trending bilibili 哔哩哔哩 b站 b站音乐 音乐区 音乐综合 音乐推荐 音乐分享 歌曲推荐 歌曲分享 好歌推荐 好歌分享 好曲推荐 好曲分享 推歌 推歌向 歌曲安利 音乐安利 好歌安利 安利音乐 乐曲推荐 乐曲分享 耳机 耳机党 戴上耳机 前奏 前奏杀 开口跪 开口脆 高潮 副歌 高潮部分 副歌部分 旋律 上头 洗脑 好听的旋律 旋律好听 绝美 惊艳 震撼 绝了 太好听了 不火天理难容 泪目 破防 打动人心 直击灵魂 音乐的力量 感受音乐 音乐无国界 无音乐不生活 用音乐表达自己 音乐是解药 原创 自制 自制视频 日常 生活 随拍 娱乐 高能 搬运 转载 转载视频 侵删 侵权删除 仅供欣赏 仅供分享 油管搬运 youtube youtube搬运 萌新 新人 新人up主 up主 bilibili新星计划 必剪 必剪创作 剪映 剪映创作 一键三连 点赞 投币 收藏 关注 点赞关注 关注点赞 求关注 求点赞 求三连 评论 弹幕 转发 支持 感谢支持 记录 分享生活 我的日常`.split(/\s+/));
-  const normalized = (v) => String(v || '').normalize('NFKC').toLowerCase().replace(/[\s#＃【】\[\]「」『』《》！!？?，,。·_]+/g, '').trim();
+  const NEEDS_NFKC = /[^\x20-\x7e\u4e00-\u9fff]/;
+  const normalized = (v) => {
+    const s = typeof v === 'string' ? v : String(v || '');
+    return (NEEDS_NFKC.test(s) ? s.normalize('NFKC') : s).toLowerCase().replace(/[\s#＃【】\[\]「」『』《》！!？?，,。·_]+/g, '');
+  };
   const genericKeys = new Set([...generic].map(normalized));
   // Match a promotion's grammatical form, not arbitrary substrings such as 音乐/日/听.
   const noiseRules = [
     /征集令|征集活动|创作激励|创作挑战|投稿活动|活动投稿|打卡挑战|挑战赛|新星计划|新星征集|新星征程|星计划|创作计划|创作营|创作季|创作大赛|创作招募|投稿季|投稿大赛|音乐分享官|音乐安利官|音乐推荐官|音乐发现官|音乐合伙人|音乐星推官|音乐星计划|音乐up主扶持|音乐激励计划/,
     /^(?:bilibili|b站|抖音|快手|网易云|网易云音乐|qq音乐|酷狗|酷我|汽水音乐|小红书|spotify|youtube)?(?:音乐)?(?:推荐|分享|安利|日推|热推|热榜|排行榜|热歌榜|飙升榜|新歌榜|流行榜|热搜榜)$/,
     /^(?:每日|每天|今日|今天|日推|私藏|私人|精选|宝藏|小众|冷门|热门|超好听|好听|经典|高质量|高品质|优质|值得收藏|不容错过|强烈推荐|单曲循环的|循环播放的|耳机里的|最近在听的|你一定听过的|那些好听的|那些被遗忘的)+(?:的)?(?:好歌|歌曲|音乐|歌单|金曲|乐曲|推荐|分享|安利|一曲|一歌|一首歌)+(?:推荐|分享|安利|合集|精选|系列|日推|打卡)?$/,
-    /^(?:音乐|歌曲|好歌|金曲|听歌|听音乐|日推|推歌)(?:推荐|分享|安利|打卡|日常|向|系列|合集|精选|时间|时刻|频道|站|bot|计划|挑战|第?[一二三四五六七八九十百\d]+[期集天回合]*)+$/,
+    /^(?:音乐|歌曲|好歌|金曲|听歌|听音乐|日推|推歌)(?:推荐|分享|安利|打卡|日常|向|系列|合集|精选|时间|时刻|频道|站|bot|计划|挑战|第?[一二三四五六七八九十百\d]+(?![一二三四五六七八九十百\d])(?:(?!合集)[期集天回合])*)+$/,
     /^(?:day|vol|part|ep|第)[.\-\d一二三四五六七八九十百]+(?:期|集|天|回|回合)?$/i,
     /^\d{4}(?:年)?(?:bilibili|b站)?(?:跨年|拜年|新年|毕业)(?:晚会|祭|纪念|季|特别节目)$/,
     /^(?:bilibili|b站)?(?:跨年晚会|毕业歌会|夏日歌会|拜年祭|毕业季|音乐年度盘点|年度音乐盘点)$/,
@@ -402,7 +406,9 @@ MV|mv|音乐视频|music video|官方mv|official mv
     /^.{1,16}(?:音乐推荐|歌曲推荐|好歌推荐|音乐分享|歌曲分享|歌单推荐|歌单分享)$/,
   ];
   const formatRules = /^(?:\d+(?:首|曲|小时|分钟|h|min))?(?:音乐|歌曲)?(?:合集|歌单|串烧|精选|连播|循环|循环版|单曲循环|无损版|高清版|完整版|纯享版|歌词版|字幕版|现场版|伴奏版|翻唱版|加速版|慢速版)(?:\d+)?$/i;
-  function isNoise(name) { const value = normalized(name); return genericKeys.has(value) || noiseRules.some((r) => r.test(value)); }
-  function isFormat(name) { return formatRules.test(normalized(name)); }
-  return { version: 2, entries, isNoise, isFormat, normalized, genericCount: genericKeys.size, ruleCount: noiseRules.length };
+  function isNoiseKey(value) { return genericKeys.has(value) || noiseRules.some((r) => r.test(value)); }
+  function isFormatKey(value) { return formatRules.test(value); }
+  function isNoise(name) { return isNoiseKey(normalized(name)); }
+  function isFormat(name) { return isFormatKey(normalized(name)); }
+  return { version: 2, entries, isNoise, isFormat, isNoiseKey, isFormatKey, normalized, genericCount: genericKeys.size, ruleCount: noiseRules.length };
 });

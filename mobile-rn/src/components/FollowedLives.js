@@ -10,7 +10,7 @@ import { IconRadio } from './icons';
 const followedCache = new Map();
 
 export default function FollowedLives({ onSelect, refreshKey = 0 }) {
-  const { account, current } = usePlayer();
+  const { account, current } = usePlayer(['account', 'current']);
   const accountKey = account?.isLogin ? String(account.mid || 'signed-in') : '';
   const [rooms, setRooms] = useState(() => followedCache.get(accountKey) || []);
   const [loading, setLoading] = useState(false);

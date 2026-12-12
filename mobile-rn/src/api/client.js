@@ -113,7 +113,10 @@ async function getWbiKeys() {
     const wbi = data.data && data.data.wbi_img;
     if (!wbi) throw new Error('无法获取 WBI 密钥');
     const keyOf = (u) => u.split('/').pop().split('.')[0];
-    wbiKeys = { img: keyOf(wbi.img_url), sub: keyOf(wbi.sub_url) };
+    const img = keyOf(wbi.img_url), sub = keyOf(wbi.sub_url);
+    const raw = img + sub;
+    const mixin = MIXIN_TAB.map((i) => raw[i]).join('').slice(0, 32);
+    wbiKeys = { img, sub, mixin };
     wbiKeysAt = Date.now();
     return wbiKeys;
   })().finally(() => { wbiPending = null; });
@@ -122,28 +125,29 @@ async function getWbiKeys() {
 
 async function signWbi(query) {
   const keys = await getWbiKeys();
-  const raw = keys.img + keys.sub;
-  const mixin = MIXIN_TAB.map((i) => raw[i]).join('').slice(0, 32);
   const params = {};
   for (const [k, v] of new URLSearchParams(query).entries()) params[k] = v;
   params.wts = Math.floor(Date.now() / 1000);
   const entries = Object.entries(params)
     .map(([k, v]) => [k, String(v).replace(/[!'()*]/g, '')])
-    .sort((a, b) => (a[0] < b[0] ? -1 : 1));
+    .sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0));
   const q = entries.map(([k, v]) => encodeURIComponent(k) + '=' + encodeURIComponent(v)).join('&');
-  return q + '&w_rid=' + md5(q + mixin);
+  return q + '&w_rid=' + md5(q + keys.mixin);
 }
 
 /* ---------- buvid3 匿名访客标识（搜索 / playurl 风控） ---------- */
 let buvidPending = null;
+let buvidFailedAt = 0;
 async function ensureBuvid() {
   if (jar.buvid3) return;
+  if (buvidFailedAt && Date.now() - buvidFailedAt < 60000) return;
   if (buvidPending) return buvidPending;
   buvidPending = (async () => {
     try {
       const data = await biliFetch('https://api.bilibili.com/x/frontend/finger/spi', { skipBuvid: true }, async (res) => JSON.parse(await res.text()));
-      if (data.data && data.data.b_3) { jar.buvid3 = data.data.b_3; scheduleJarSave(); }
-    } catch (e) { /* 失败不影响后续请求 */ }
+      if (data.data && data.data.b_3) { jar.buvid3 = data.data.b_3; buvidFailedAt = 0; scheduleJarSave(); }
+      else buvidFailedAt = Date.now();
+    } catch (e) { buvidFailedAt = Date.now(); /* 失败不影响后续请求 */ }
     buvidPending = null;
   })();
   return buvidPending;
@@ -212,14 +216,18 @@ export async function get(url, opts = {}) {
   try {
     const isSearch = /^https:\/\/api\.bilibili\.com\/x\/web-interface\/(?:wbi\/)?search\//.test(url);
     if (isSearch) {
+      if (opts.signal?.aborted) return { status: -1, body: '请求超时，请检查网络' };
       // Pace starts without waiting for earlier responses; completed pages still
       // display immediately. A server rejection pauses subsequent search calls.
       searchQueue = searchQueue.then(async () => {
+        if (opts.signal?.aborted) return;
         const delay = nextSearchAt - Date.now();
         if (delay > 0) await new Promise((resolve) => setTimeout(resolve, delay));
+        if (opts.signal?.aborted) return;
         nextSearchAt = Date.now() + 750;
       });
       await searchQueue;
+      if (opts.signal?.aborted) return { status: -1, body: '请求超时，请检查网络' };
       if (Date.now() < searchBlockedUntil) return { status: 429, body: '搜索请求冷却中，请稍后重试' };
     }
     return await biliFetch(url, opts, async (res) => {
@@ -282,6 +290,7 @@ export async function qrStart() {
 // 返回 { ok, code, message, auth? }；code 0 成功 / 86038 过期 / 86090 已扫码 / 86101 未扫码
 export async function qrPoll(key) {
   try {
+    const pollRevision = authRevision;
     const r = await get('https://passport.bilibili.com/x/passport-login/web/qrcode/poll?qrcode_key='
       + encodeURIComponent(key || ''), { referer: 'https://passport.bilibili.com/login' });
     if (r.status !== 200) throw new Error('HTTP ' + r.status);
@@ -289,6 +298,7 @@ export async function qrPoll(key) {
     if (json.code !== 0 || !json.data) throw new Error(json.message || '二维码轮询失败');
     const result = { ok: true, code: json.data.code, message: json.data.message || '' };
     if (json.data.code === 0) {
+      if (pollRevision !== authRevision) return { ok: false, message: '登录状态已变更，请重新扫码' };
       // Set-Cookie 已被 captureCookies 入罐；部分环境拿不到 Set-Cookie 时，
       // 从成功回调 URL 的 query 里补 SESSDATA / bili_jct 等关键 cookie。
       try {
@@ -555,7 +565,9 @@ export async function appGet(path, params = {}, { signal, timeout } = {}) {
     // Do not delete a newer grant if an old in-flight feed request is rejected.
     await appCredentialWrite(async () => {
       const current = await SecureStore.getItemAsync(session.storageKey);
-      if (current && JSON.parse(current).token === auth.token) await SecureStore.deleteItemAsync(session.storageKey);
+      let parsed = null;
+      try { parsed = current ? JSON.parse(current) : null; } catch {}
+      if (parsed && parsed.token === auth.token) await SecureStore.deleteItemAsync(session.storageKey);
     });
     session.check();
     throw appAuthRequired(`B 站已拒绝当前 App 令牌（${error.code}），请重新授权`);

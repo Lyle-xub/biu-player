@@ -115,9 +115,13 @@ export function PlayerProvider({ children }) {
   savedLibraryRef.current = savedLibrary;
   const collectionWrites = useRef(Promise.resolve());
   const [history, setHistory] = useState([]);
+  const historyRef = useRef(history);
+  historyRef.current = history;
   const [quality, setQualityState] = useState(1);
   const qualityEdited = useRef(false);
   const [lyricSettings, setLyricSettings] = useState({});
+  const lyricSettingsRef = useRef(lyricSettings);
+  lyricSettingsRef.current = lyricSettings;
   const [lyricEffect, setLyricEffectState] = useState('simple');
   const [desktopLyricsEnabled, setDesktopLyricsEnabledState] = useState(true);
   const [lockScreenLyricsEnabled, setLockScreenLyricsEnabledState] = useState(true);
@@ -144,12 +148,19 @@ export function PlayerProvider({ children }) {
   const videoRequest = useRef(null);
   const replaceChain = useRef(Promise.resolve()); // 串行化 replaceAsync，防串台
   const playbackSessionRef = useRef(null);
+  const lastSavedSession = useRef(null);
   const sessionRestoreStarted = useRef(false);
   const deferredSession = useRef(null);
   const sessionWrites = useRef(Promise.resolve());
-  const saveSession = useCallback(() => {
-    if (!playbackSessionRef.current) return;
-    const saved = { ...playbackSessionRef.current };
+  const saveSession = useCallback((force = false) => {
+    const currentSession = playbackSessionRef.current;
+    if (!currentSession) return;
+    const roundedPos = Math.floor((Number(currentSession.position) || 0) * 2) / 2;
+    const prev = lastSavedSession.current;
+    if (!force && prev && prev.queue === currentSession.queue && prev.index === currentSession.index
+      && prev.source === currentSession.source && prev.position === roundedPos) return;
+    lastSavedSession.current = { queue: currentSession.queue, index: currentSession.index, source: currentSession.source, position: roundedPos };
+    const saved = { ...currentSession };
     sessionWrites.current = sessionWrites.current.catch(() => {}).then(async () => {
       await AsyncStorage.setItem(PLAYBACK_SESSION_KEY, await backgroundCompute('stringify', saved));
     }).catch(() => {});
@@ -178,7 +189,8 @@ export function PlayerProvider({ children }) {
       accountScope.current = nextScope;
       likesRef.current = Array.isArray(nextLikes) ? nextLikes : [];
       setLikes(likesRef.current);
-      setHistory(Array.isArray(nextHistory) ? nextHistory : []);
+      historyRef.current = Array.isArray(nextHistory) ? nextHistory : [];
+      setHistory(historyRef.current);
       savedLibraryRef.current = Array.isArray(nextLibrary) ? nextLibrary : [];
       setSavedLibrary(savedLibraryRef.current);
       libraryReadyRef.current = true;
@@ -207,7 +219,12 @@ export function PlayerProvider({ children }) {
           AsyncStorage.getItem(DYNAMIC_ISLAND_LYRICS_KEY),
         ]);
         if (q !== null && !qualityEdited.current) setQualityState(normalizePlaybackQuality(q));
-        if (lyric) setLyricSettings(JSON.parse(lyric) || {});
+        if (lyric) {
+          const parsed = JSON.parse(lyric) || {};
+          const merged = { ...parsed, ...lyricSettingsRef.current };
+          lyricSettingsRef.current = merged;
+          setLyricSettings(merged);
+        }
         if (desktopLyrics !== null && !desktopLyricsEdited.current) {
           setDesktopLyricsEnabledState(JSON.parse(desktopLyrics) !== false);
         }
@@ -293,7 +310,7 @@ export function PlayerProvider({ children }) {
     pendingSeek.current = null;
     resolvingRef.current = true;
     playbackSessionRef.current = { queue: list, index: i, position: startAt, source: queueSourceRef.current };
-    saveSession();
+    saveSession(true);
     try {
       // 自动续播时保留 playWhenReady：pause 会让 Android 媒体服务退出前台，
       // 随后的后台取流 / 重新播放可能被系统限制。replaceAsync 本身会切换旧媒体。
@@ -348,6 +365,7 @@ export function PlayerProvider({ children }) {
       // 串行 replace：过期的加载流程到这一步直接丢弃，只有最新 track 能落地
       replaceChain.current = replaceChain.current.catch(() => {}).then(async () => {
         if (token !== tokenRef.current) return;
+        playbackPlayer = activePlayer.current;
         if (prepared?.player) {
           const incoming = prepared.player;
           // Keep the loaded AVPlayerItem / ExoPlayer and its buffer intact: no
@@ -418,11 +436,10 @@ export function PlayerProvider({ children }) {
         if (autoplay) playbackPlayer.play();
         else playbackPlayer.pause();
         if (!t.isLive && autoplay) {
-          setHistory((h) => {
-            const nextH = [t, ...h.filter((x) => trackKeyOf(x) !== trackKeyOf(t))].slice(0, 100);
-            persistLibrary(HISTORY_KEY, nextH);
-            return nextH;
-          });
+          const nextH = [t, ...historyRef.current.filter((x) => trackKeyOf(x) !== trackKeyOf(t))].slice(0, 100);
+          historyRef.current = nextH;
+          setHistory(nextH);
+          if (libraryReadyRef.current) persistLibrary(HISTORY_KEY, nextH);
         }
       });
       await replaceChain.current;
@@ -460,6 +477,8 @@ export function PlayerProvider({ children }) {
       deferredSession.current = { position: restoredPosition };
       playbackSessionRef.current = { queue: saved.queue, index: restoredIndex,
         position: restoredPosition, source: queueSourceRef.current };
+      lastSavedSession.current = { queue: saved.queue, index: restoredIndex,
+        source: queueSourceRef.current, position: Math.floor(restoredPosition * 2) / 2 };
       setQueue(saved.queue);
       setIndex(restoredIndex);
       setCurrentTime((segmentRange(saved.queue[restoredIndex])?.from || 0) + restoredPosition);
@@ -491,6 +510,8 @@ export function PlayerProvider({ children }) {
   const syncDiscoveryQueue = useCallback((tracks) => {
     if (queueSource !== 'discovery' || !current || tracks === queue) return;
     if (!tracks.length) {
+      playIntentRef.current = false;
+      pendingAutoplayUri.current = null;
       player.pause(); setQueue([]); setIndex(-1);
       listeningRef.current?.start(null);
       playbackSessionRef.current = { queue: [], index: -1, position: 0, source: 'discovery' };
@@ -729,29 +750,22 @@ export function PlayerProvider({ children }) {
       return changed ? next : list;
     };
     setQueue((list) => patch(list));
-    setLikes((list) => {
-      const next = patch(list);
-      if (next !== list) {
-        likesRef.current = next;
-        persistLibrary(LIKES_KEY, next);
-      }
-      return next;
-    });
-    setSavedLibrary((list) => {
-      const next = patch(list);
-      if (next !== list) {
-        savedLibraryRef.current = next;
-        persistLibrary(MUSIC_LIBRARY_KEY, next);
-      }
-      return next;
-    });
-    setHistory((list) => {
-      const next = patch(list);
-      if (next !== list) persistLibrary(HISTORY_KEY, next);
-      return next;
-    });
+    if (libraryReadyRef.current) {
+      changeCollections((before) => ({ likes: patch(before.likes), library: patch(before.library) })).catch(() => {});
+    } else {
+      const nextLikes = patch(likesRef.current);
+      if (nextLikes !== likesRef.current) { likesRef.current = nextLikes; setLikes(nextLikes); }
+      const nextSaved = patch(savedLibraryRef.current);
+      if (nextSaved !== savedLibraryRef.current) { savedLibraryRef.current = nextSaved; setSavedLibrary(nextSaved); }
+    }
+    const nextHistory = patch(historyRef.current);
+    if (nextHistory !== historyRef.current) {
+      historyRef.current = nextHistory;
+      setHistory(nextHistory);
+      if (libraryReadyRef.current) persistLibrary(HISTORY_KEY, nextHistory);
+    }
     return author.mid;
-  }, [persistLibrary]);
+  }, [changeCollections, persistLibrary]);
   const libraryTracks = useMemo(() => {
     const seen = new Set();
     return [...likes, ...savedLibrary].filter((track) => {
@@ -763,12 +777,11 @@ export function PlayerProvider({ children }) {
   }, [likes, savedLibrary]);
 
   const updateLyricSettings = useCallback((track, patch) => {
-    setLyricSettings((all) => {
-      const key = trackKeyOf(track);
-      const updated = { ...all, [key]: { ...all[key], ...patch } };
-      persist(LYRIC_KEY, updated);
-      return updated;
-    });
+    const key = trackKeyOf(track);
+    const updated = { ...lyricSettingsRef.current, [key]: { ...lyricSettingsRef.current[key], ...patch } };
+    lyricSettingsRef.current = updated;
+    setLyricSettings(updated);
+    persist(LYRIC_KEY, updated);
   }, [persist]);
 
   const { recommendationManager, recommendationProfile } = useRecommendationProfile(account, likes, libraryReady);
@@ -876,7 +889,9 @@ export function PlayerProvider({ children }) {
   const endedToken = useRef(-1);
   const advanceOnce = () => {
     const s = autoNextRef.current;
-    if (!s.queue.length || s.isLive || resolvingRef.current || (pendingSeek.current?.isSourceSwitch || pendingSeek.current?.isSegmentSwitch || pendingSeek.current?.isSystemSeek) || endedToken.current === tokenRef.current) return;
+    const p = pendingSeek.current;
+    const blockedSeek = !!(p && (p.isSourceSwitch || p.isSegmentSwitch || (p.isSystemSeek && Date.now() - p.started < 2500)));
+    if (!s.queue.length || s.isLive || resolvingRef.current || blockedSeek || endedToken.current === tokenRef.current) return;
     endedToken.current = tokenRef.current;
     nextRef.current();
   };
@@ -892,6 +907,7 @@ export function PlayerProvider({ children }) {
     videoLoad.current = null;
     setVideoSource(null);
     pendingAutoplayUri.current = null;
+    playIntentRef.current = false;
     setSourcePending(false);
     setPlayError(error?.message || '视频播放失败，请点击重试');
   });
@@ -954,6 +970,14 @@ export function PlayerProvider({ children }) {
       load.loaded = true;
       setSourcePending(false);
       publishVideoSource();
+    } else if (load?.player === player && player.status === 'error') {
+      loadedMediaKey.current = null;
+      videoLoad.current = null;
+      setVideoSource(null);
+      pendingAutoplayUri.current = null;
+      playIntentRef.current = false;
+      setSourcePending(false);
+      setPlayError('视频播放失败，请点击重试');
     }
     for (const previous of ownedPlayers.current) {
       if (previous === player || previous === activePlayer.current) continue;
@@ -1074,6 +1098,7 @@ export function usePlayer(fields) {
 // progression and usePlayer's imperative position getter always remain live.
 export function usePlaybackProgress({ background = false } = {}) {
   const store = useContext(PlaybackProgressContext);
+  const subscribe = background ? (store.subscribeLive || store.subscribe) : (store.subscribeVisible || store.subscribe);
   const getSnapshot = background ? store.getSnapshot : store.getVisibleSnapshot;
-  return useSyncExternalStore(store.subscribe, getSnapshot, getSnapshot);
+  return useSyncExternalStore(subscribe, getSnapshot, getSnapshot);
 }

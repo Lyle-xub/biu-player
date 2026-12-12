@@ -33,7 +33,7 @@
     const button = (label, action, id = '', disabled = false) => `<button class="daily-secondary" type="button" data-daily="${action}" data-id="${esc(id)}" ${disabled ? 'disabled' : ''}>${esc(label)}</button>`;
     const photo = (t, seed) => `<span class="daily-photo-fallback">${root.coverSVG(20 + D.hash(seed) % 12, 320)}</span>${t?.pic ? `<img src="${esc(t.pic)}" alt="" loading="lazy" draggable="false">` : ''}`;
     let overlay, panel, board, stage, closing = false, disposed = false, expanded = '', message = '';
-    let homeKey = '', headerKey = '', contextKey = '', geometry, drag, dragFrame, pendingRender = false;
+    let homeKey = '', headerKey = '', contextKey = '', geometry, drag, dragFrame, panFrame, pendingRender = false;
     let positions = new Map(), cards = new Map(), resizeObserver, viewObserver, pan = { x: 0, y: 0 };
     const snapshot = () => manager.getSnapshot();
     const entryNow = () => D.current(snapshot().daily);
@@ -52,16 +52,17 @@
       node.style.transform = `translate3d(${position.x}px,${position.y}px,0) rotate(${position.angle}deg)`;
       node.style.zIndex = position.z;
     }
-    function arrange() {
+    function arrange(force = true) {
       if (!stage || closing || drag || document.body.dataset.view !== 'daily' || !board.clientWidth) return;
       const tracks = entryNow()?.tracks || [], width = Math.max(board.clientWidth + 320, 1500);
+      if (!force && geometry && geometry.width === width && geometry.count === tracks.length) return;
       const old = geometry;
-      geometry = { ...layout(width, tracks.length, (key) => D.hash(contextKey + key)), width };
+      geometry = { ...layout(width, tracks.length, (key) => D.hash(contextKey + key)), width, count: tracks.length };
       stage.style.width = `${width}px`; stage.style.height = `${geometry.height}px`; stage.style.setProperty('--photo-width', `${geometry.cardWidth}px`);
       if (!old) pan = { x: (width - board.clientWidth) / 2, y: 0 };
       tracks.forEach((t, i) => {
         let p = positions.get(t.bvid);
-        if (!p) { p = { ...geometry.positions[i] }; positions.set(t.bvid, p); }
+        if (!p) { p = { ...geometry.positions[i], blur: '' }; positions.set(t.bvid, p); }
         else if (old && old.width !== width) p.x = clamp(p.x * width / old.width, 20, width - geometry.cardWidth - 20);
         p.y = clamp(p.y, 20, geometry.height - geometry.cardHeight - 20);
         const node = cards.get(t.bvid); if (node) paintCard(node, p);
@@ -87,26 +88,32 @@
         if (focus?.daily) findAction(heading, focus)?.focus({ preventScroll: true });
       }
       const ids = new Set(tracks.map((t) => t.bvid));
-      for (const [id, node] of cards) if (!ids.has(id)) { node.remove(); cards.delete(id); positions.delete(id); }
+      let removed = false;
+      for (const [id, node] of cards) if (!ids.has(id)) { node.remove(); cards.delete(id); positions.delete(id); removed = true; }
       const added = [];
       tracks.forEach((t, i) => {
         let node = cards.get(t.bvid);
+        const badgeText = String(i + 1).padStart(2, '0');
         if (!node) {
           node = document.createElement('article'); node.className = 'daily-polaroid'; node.dataset.card = t.bvid;
           node.tabIndex = 0; node.setAttribute('aria-label', `${t.title}，按 Enter 播放`); node.setAttribute('aria-describedby', 'daily-drag-help');
           const secs = Math.floor(D.durationOf(t));
-          node.innerHTML = `<div class="daily-polaroid-surface"><div class="daily-polaroid-photo">${photo(t, t.bvid)}<span class="daily-photo-index">${String(i + 1).padStart(2, '0')}</span></div><div class="daily-polaroid-caption"><b title="${esc(t.title)}">${esc(t.title)}</b><small>${esc(t.up || '未知音乐人')}</small><div class="daily-polaroid-footer"><span>${Math.floor(secs / 60)}:${String(secs % 60).padStart(2, '0')}</span><button data-daily="play" data-id="${esc(t.bvid)}" aria-label="播放 ${esc(t.title)}">${icon('play')}</button><button data-daily="more" data-id="${esc(t.bvid)}" aria-label="${esc(t.title)}的推荐理由与反馈">···</button></div></div></div>`;
+          node.innerHTML = `<div class="daily-polaroid-surface"><div class="daily-polaroid-photo">${photo(t, t.bvid)}<span class="daily-photo-index">${badgeText}</span></div><div class="daily-polaroid-caption"><b title="${esc(t.title)}">${esc(t.title)}</b><small>${esc(t.up || '未知音乐人')}</small><div class="daily-polaroid-footer"><span>${Math.floor(secs / 60)}:${String(secs % 60).padStart(2, '0')}</span><button data-daily="play" data-id="${esc(t.bvid)}" aria-label="播放 ${esc(t.title)}">${icon('play')}</button><button data-daily="more" data-id="${esc(t.bvid)}" aria-label="${esc(t.title)}的推荐理由与反馈">···</button></div></div></div>`;
           cards.set(t.bvid, node); stage.append(node); added.push(node);
+        } else {
+          const badge = node.querySelector('.daily-photo-index');
+          if (badge && badge.textContent !== badgeText) badge.textContent = badgeText;
         }
       });
-      arrange();
+      arrange(added.length > 0 || removed || !geometry);
       panel.querySelector('.daily-empty').hidden = tracks.length > 0;
       panel.querySelector('.daily-empty').textContent = state.dailyBusy ? '正在为今天收集音乐…' : '还没有合适的歌曲，试试重新生成。';
-      added.forEach((node, i) => {
-        if (reduced.matches) return;
-        node.animate([{ opacity: 0, transform: `translate3d(${geometry.width / 2 - geometry.cardWidth / 2}px,${pan.y + 70}px,0) rotate(-12deg) scale(.72)` },
-          { opacity: 1, transform: node.style.transform }], { duration: 650, delay: Math.min(i * 24, 260), easing: 'cubic-bezier(.16,1,.3,1)', fill: 'backwards' });
-      });
+      if (geometry && !reduced.matches) {
+        added.forEach((node, i) => {
+          node.animate([{ opacity: 0, transform: `translate3d(${geometry.width / 2 - geometry.cardWidth / 2}px,${pan.y + 70}px,0) rotate(-12deg) scale(.72)` },
+            { opacity: 1, transform: node.style.transform }], { duration: 650, delay: Math.min(i * 24, 260), easing: 'cubic-bezier(.16,1,.3,1)', fill: 'backwards' });
+        });
+      }
       feedback();
     }
     function feedback() {
@@ -131,30 +138,41 @@
       overlay.addEventListener('pointercancel', pointerEnd); overlay.addEventListener('lostpointercapture', pointerEnd);
       board.addEventListener('wheel', wheel, { passive: false }); board.addEventListener('focusin', revealCard);
       overlay.addEventListener('error', imageError, true);
-      resizeObserver = new ResizeObserver(arrange); resizeObserver.observe(board);
+      resizeObserver = new ResizeObserver(() => arrange(true)); resizeObserver.observe(board);
       viewObserver = new MutationObserver(() => {
         if (document.body.dataset.view === 'daily') { render(); manager.generateDaily().catch(() => {}); }
         else { pointerEnd(); expanded = ''; cards.forEach((node) => node.getAnimations().forEach((a) => a.cancel())); }
       });
       viewObserver.observe(document.body, { attributes: true, attributeFilter: ['data-view'] });
     }
+    function schedulePan() {
+      if (!panFrame) panFrame = requestAnimationFrame(() => { panFrame = null; paintPan(); });
+    }
     function paintPan() {
       if (!geometry || !board) return;
-      pan = clampPan(pan, geometry, board.clientWidth, board.clientHeight);
+      const vw = board.clientWidth, vh = board.clientHeight;
+      pan = clampPan(pan, geometry, vw, vh);
       stage.style.transform = `translate3d(${-pan.x}px,${-pan.y}px,0)`;
       // Blur only each photograph's surface, leaving the page background untouched.
-      const halfWidth = Math.max(1, board.clientWidth / 2), halfHeight = Math.max(1, board.clientHeight / 2);
+      const halfWidth = Math.max(1, vw / 2), halfHeight = Math.max(1, vh / 2);
       cards.forEach((node, id) => {
         const p = positions.get(id); if (!p) return;
         const distance = Math.hypot((p.x + geometry.cardWidth / 2 - pan.x - halfWidth) / halfWidth,
           (p.y + geometry.cardHeight / 2 - pan.y - halfHeight) / halfHeight);
-        node.style.setProperty('--depth-blur', `${(clamp((distance - .4) / .85, 0, 1) * 5).toFixed(2)}px`);
+        const blurVal = clamp((distance - .4) / .85, 0, 1) * 5;
+        const blur = blurVal > 0.01 ? `${blurVal.toFixed(2)}px` : '0px';
+        if (p.blur !== blur) {
+          p.blur = blur;
+          node.style.setProperty('--depth-blur', blur);
+          node.style.setProperty('--depth-filter', blur === '0px' ? 'none' : `blur(${blur})`);
+        }
       });
     }
     function pointerDown(event) {
       if (closing || drag || event.button !== 0 || event.target.closest('button') || !board.contains(event.target)) return;
       drag = { pointerId: event.pointerId, startX: event.clientX, startY: event.clientY, clientX: event.clientX, clientY: event.clientY, x: pan.x, y: pan.y };
-      board.setPointerCapture(event.pointerId); board.classList.add('panning'); event.preventDefault();
+      try { board.setPointerCapture(event.pointerId); } catch { /* Non-capturable pointer */ }
+      board.classList.add('panning'); event.preventDefault();
     }
     function pointerMove(event) {
       if (drag?.pointerId !== event.pointerId) return;
@@ -169,24 +187,27 @@
     function pointerEnd(event) {
       if (!drag || event && event.pointerId !== drag.pointerId) return;
       cancelAnimationFrame(dragFrame); moveFrame(); const old = drag; drag = null;
-      board.classList.remove('panning'); if (board.hasPointerCapture(old.pointerId)) board.releasePointerCapture(old.pointerId);
-      if (pendingRender && !closing) { pendingRender = false; render(); } else if (!closing) arrange();
+      board.classList.remove('panning'); if (board.hasPointerCapture?.(old.pointerId)) board.releasePointerCapture(old.pointerId);
+      if (pendingRender && !closing) { pendingRender = false; render(); }
     }
     function wheel(event) {
       if (!geometry || event.ctrlKey || closing) return;
       event.preventDefault();
       const unit = event.deltaMode === 1 ? 16 : event.deltaMode === 2 ? board.clientHeight : 1;
-      pan.x += (event.shiftKey ? event.deltaY : event.deltaX) * unit;
+      pan.x += (event.shiftKey ? (event.deltaY || event.deltaX) : event.deltaX) * unit;
       pan.y += (event.shiftKey ? 0 : event.deltaY) * unit;
-      paintPan();
+      schedulePan();
     }
     function revealCard(event) {
       const node = event.target.closest('[data-card]'); if (!node || !geometry) return;
       // Keep keyboard focus visible without letting overflow scrolling shift the canvas itself.
       board.scrollTop = board.scrollLeft = 0;
       const p = positions.get(node.dataset.card);
-      pan.x = clamp(pan.x, p.x + geometry.cardWidth + 20 - board.clientWidth, p.x - 20);
-      pan.y = clamp(pan.y, p.y + geometry.cardHeight + 20 - board.clientHeight, p.y - 20);
+      if (!p) return;
+      const minX = p.x + geometry.cardWidth + 20 - board.clientWidth, maxX = p.x - 20;
+      const minY = p.y + geometry.cardHeight + 20 - board.clientHeight, maxY = p.y - 20;
+      pan.x = minX <= maxX ? clamp(pan.x, minX, maxX) : p.x + geometry.cardWidth / 2 - board.clientWidth / 2;
+      pan.y = minY <= maxY ? clamp(pan.y, minY, maxY) : p.y + geometry.cardHeight / 2 - board.clientHeight / 2;
       paintPan();
     }
     function imageError(event) { if (event.target.tagName === 'IMG') event.target.hidden = true; }
@@ -199,7 +220,7 @@
         else if (action === 'save') { await save(entry); message = '已保存为本地歌单'; }
         else if (action === 'more') expanded = expanded === id ? '' : id;
         else if (action === 'dismiss') expanded = '';
-        else if (action === 'generate') await manager.generateDaily(!entry?.error);
+        else if (action === 'generate') await manager.generateDaily(!entry?.error, { resume: !!entry?.error });
         else if (['ignore', 'mute', 'block'].includes(action)) {
           await manager.dailyAction({ type: { ignore: 'ignored', mute: 'muted', block: 'blocked' }[action], name: id }); expanded = '';
           message = action === 'block' ? '已从每日推荐中排除，可在画像设置中恢复' : '偏好已保存，重新生成或明天生效';
@@ -217,7 +238,7 @@
         event.preventDefault(); const delta = event.shiftKey ? 100 : 40;
         pan.x += event.key === 'ArrowRight' ? delta : event.key === 'ArrowLeft' ? -delta : 0;
         pan.y += event.key === 'ArrowDown' ? delta : event.key === 'ArrowUp' ? -delta : 0;
-        paintPan(); return;
+        schedulePan(); return;
       }
       if (card && !event.target.closest('button') && event.key === 'Enter') { event.preventDefault(); card.querySelector('[data-daily="play"]').click(); return; }
     }
@@ -228,7 +249,7 @@
     root.addEventListener('focus', refresh);
     const timer = setTimeout(refresh, 3000);
     const dispose = () => {
-      disposed = true; closing = true; pointerEnd(); resizeObserver?.disconnect(); clearTimeout(timer); viewObserver?.disconnect(); unsubscribe();
+      disposed = true; closing = true; cancelAnimationFrame(panFrame); panFrame = null; pointerEnd(); resizeObserver?.disconnect(); clearTimeout(timer); viewObserver?.disconnect(); unsubscribe();
       for (const [name, handler] of [['click', act], ['pointerdown', pointerDown], ['pointermove', pointerMove], ['pointerup', pointerEnd], ['pointercancel', pointerEnd], ['lostpointercapture', pointerEnd]]) overlay.removeEventListener(name, handler);
       overlay.removeEventListener('error', imageError, true); overlay.replaceChildren(); host.replaceChildren(); host.removeEventListener('error', imageError, true); document.removeEventListener('keydown', keyboard, true); root.removeEventListener('focus', refresh);
     };
