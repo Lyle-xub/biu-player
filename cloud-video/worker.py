@@ -70,8 +70,9 @@ def main():
             raise
         emit(dict(type='result',snapshotId=codec.sha(payload)[:32],librarySha256=meta['librarySha256'],symbols=len(packets),duration=len(packets)/2))
     elif request['operation']=='decode':
-        codec.require(str(request.get('url','')).startswith('https://'),'expected HTTPS URL')
-        proof=stream_read.restore(request['url'],key,request['output'],request['snapshotId'],on_event=emit)
+        target=str(request.get('url',''))
+        codec.require('://' not in target or target.startswith('https://'),'expected HTTPS URL or local file')
+        proof=stream_read.restore(target,key,request['output'],request['snapshotId'],on_event=emit)
         emit(dict(type='result',**proof))
     else:raise ValueError('unsupported operation')
 
