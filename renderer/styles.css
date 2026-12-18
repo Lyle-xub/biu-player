@@ -796,7 +796,7 @@ body.live-on .live-progress-dot { animation-play-state: running; }
   font-size: 9px; letter-spacing: .055em; color: rgba(255,255,255,.48); }
 @keyframes live-dot-pulse { 0%,100% { opacity: .48; transform: scale(.78); } 50% { opacity: 1; transform: scale(1); } }
 .progress-controls .pp-title {
-  position: absolute; left: 92px; right: 124px; top: 11px;
+  position: absolute; left: 92px; right: 152px; top: 11px;
   min-width: 0; text-align: center; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
   font-size: 13px; font-weight: 680; letter-spacing: .025em; color: rgba(255,255,255,.93);
 }
@@ -804,7 +804,7 @@ body.live-on .live-progress-dot { animation-play-state: running; }
 .progress-controls button.pp-step { width: 26px; height: 26px; border-radius: 8px; opacity: .62; }
 .progress-controls button.pp-step:hover { opacity: 1; }
 .progress-controls #ppPrev { left: 64px; }
-.progress-controls #ppNext { right: 94px; }
+.progress-controls #ppNext { right: 124px; }
 .progress-controls button {
   position: absolute; top: 50%; width: 32px; height: 32px; border: 0; border-radius: 9px; padding: 0;
   display: grid; place-items: center; color: rgba(255,255,255,.84);
@@ -817,8 +817,35 @@ body.live-on .live-progress-dot { animation-play-state: running; }
   transition: transform .3s cubic-bezier(.2,1.3,.3,1), box-shadow .25s ease, background .2s ease; }
 .progress-controls button.pp-play:hover { transform: translateY(-50%) scale(1.07); box-shadow: 0 0 0 7px rgba(255,255,255,.08), 0 14px 30px rgba(0,0,0,.3); }
 .progress-controls button.pp-play:active { transform: translateY(-50%) scale(.92); }
-.progress-controls #ppMode { right: 58px; opacity: .62; }
-.progress-controls #ppQueue { right: 18px; opacity: .62; }
+.progress-controls #ppMode { right: 88px; opacity: .62; }
+.progress-controls .pp-vol {
+  position: absolute; right: 52px; top: 50%; width: 32px; height: 32px;
+  transform: translateY(-50%); pointer-events: auto;
+}
+.progress-controls .pp-vol > button {
+  position: static; width: 100%; height: 100%; transform: none; opacity: .62;
+}
+.progress-controls .pp-vol > button:hover { transform: scale(1.1); opacity: 1; }
+.progress-controls .pp-vol .vol-pop {
+  position: absolute; left: 50%; bottom: calc(100% + 12px);
+  transform: translateX(-50%) translateY(4px);
+  display: none; align-items: center; gap: 10px;
+  padding: 10px 14px; cursor: default;
+  background: rgba(9,11,7,.82);
+}
+.progress-controls .pp-vol .vol-pop::after {
+  content: ""; position: absolute; left: 0; right: 0; top: 100%; height: 14px;
+}
+.progress-controls .pp-vol:hover .vol-pop,
+.progress-controls .pp-vol:focus-within .vol-pop,
+.progress-controls .pp-vol.dragging .vol-pop {
+  display: flex; transform: translateX(-50%) translateY(0);
+}
+.progress-controls .pp-vol .vol-val {
+  flex: none; min-width: 28px; text-align: right;
+  font-size: 10px; color: rgba(255,255,255,.72); font-variant-numeric: tabular-nums;
+}
+.progress-controls #ppQueue { right: 16px; opacity: .62; }
 .progress-controls #ppMode:hover, .progress-pill #ppQueue:hover { opacity: 1; }
 /* 封面缩略图与喜欢钮仅供移动端迷你播放条，桌面端隐藏 */
 .pp-cover, .progress-controls .pp-like { display: none; }
@@ -827,17 +854,17 @@ body.live-on .live-progress-dot { animation-play-state: running; }
   filter: drop-shadow(0 0 5px color-mix(in srgb, var(--art-1) 65%, transparent));
 }
 .progress-controls #ppMode svg { width: 20px; height: 20px; overflow: visible; }
-.progress-pill:hover, .progress-pill:focus-within {
+.progress-pill:hover, .progress-pill:focus-within, .progress-pill:has(.pp-vol.dragging) {
   transform: translate3d(-50%,-2px,0);
 }
-.progress-pill:hover::before, .progress-pill:focus-within::before {
+.progress-pill:hover::before, .progress-pill:focus-within::before, .progress-pill:has(.pp-vol.dragging)::before {
   transform: scale3d(1,1,1); background: rgba(9,11,7,.72); box-shadow: 0 18px 48px rgba(0,0,0,.28);
 }
-.progress-pill:hover .progress-controls, .progress-pill:focus-within .progress-controls {
+.progress-pill:hover .progress-controls, .progress-pill:focus-within .progress-controls, .progress-pill:has(.pp-vol.dragging) .progress-controls {
   opacity: 1; transform: translate3d(0,0,0) scale(1);
 }
-.progress-pill:hover .progress-main, .progress-pill:focus-within .progress-main {
-  left: 92px; right: 118px; top: 54px; transform: translateY(-50%);
+.progress-pill:hover .progress-main, .progress-pill:focus-within .progress-main, .progress-pill:has(.pp-vol.dragging) .progress-main {
+  left: 92px; right: 152px; top: 54px; transform: translateY(-50%);
   transition: transform .42s cubic-bezier(.16,.86,.24,1), left .36s cubic-bezier(.16,.86,.24,1), right .36s cubic-bezier(.16,.86,.24,1);
 }
 /* 上下各扩 7px 透明热区方便按住拖动；视觉条用 ::before 画，保持两端圆角 */
@@ -889,8 +916,9 @@ body.is-playing:not([data-view="playing"]):not([data-view="daily"]) .mini-player
 }
 .mini-player .vol:hover .vol-pop,
 .mini-player .vol-pop:hover { display: block; transform: translateX(-50%) translateY(0); }
-.vol-track { display: block; position: relative; width: 110px; height: 3px;
-  border-radius: 2px; background: rgba(255,255,255,.18); cursor: pointer; }
+.vol-track { display: block; position: relative; width: 96px; height: 3px;
+  border-radius: 2px; background: rgba(255,255,255,.18); cursor: pointer; touch-action: none; }
+.vol-track::before { content: ""; position: absolute; left: 0; right: 0; top: -8px; bottom: -8px; }
 .vol-track i { position: absolute; left: 0; top: 0; bottom: 0; width: 80%;
   background: #fff; border-radius: 2px; }
 .vol-track i::after { content: ""; position: absolute; right: -6px; top: 50%;

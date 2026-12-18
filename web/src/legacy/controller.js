@@ -4025,6 +4025,7 @@ function syncVideoOptionButtons() {
   $('vMute').title = muted ? '取消静音' : '静音';
   $('vIcSound').style.display = muted ? 'none' : '';
   $('vIcMuted').style.display = muted ? '' : 'none';
+  syncVolumeUi();
 
   const dmOn = !!settings.danmaku;
   $('vDmToggle').classList.toggle('on', dmOn);
@@ -4434,16 +4435,61 @@ $('ppTrack').addEventListener('pointerdown', (e) => {
 
 /* ---------- 音量 ---------- */
 let volumeSaveTimer = 0;
+let lastAudibleVolume = 0.8;
+function isPlaybackMuted() {
+  if (state.current?.isLive) return !!liveVideo.muted;
+  return !!(videoModeOn() && !videoUsesSeparateAudio() ? video.muted : audio.muted);
+}
+function setPlaybackMuted(muted) {
+  muted = !!muted;
+  audio.muted = muted;
+  liveVideo.muted = muted;
+  video.muted = videoUsesSeparateAudio() ? true : muted;
+  syncVolumeUi();
+  if ($('vMute')) syncVideoOptionButtons();
+}
+function syncVolumeUi() {
+  const muted = isPlaybackMuted();
+  const effective = muted ? 0 : audio.volume;
+  const pct = Math.round(effective * 100);
+  $('volFill').style.width = pct + '%';
+  $('volWave').style.display = pct === 0 ? 'none' : '';
+  if ($('volMuteX')) $('volMuteX').style.display = pct === 0 ? '' : 'none';
+  if ($('volVal')) $('volVal').textContent = pct + '%';
+  if ($('volTrack')) $('volTrack').setAttribute('aria-valuenow', String(pct));
+  const btn = $('ppVolBtn');
+  if (btn) {
+    btn.setAttribute('aria-pressed', String(muted || pct === 0));
+    btn.setAttribute('aria-label', muted || pct === 0 ? '取消静音' : '静音');
+    btn.title = muted ? '已静音（点击恢复）' : `音量 ${pct}%`;
+  }
+}
+function toggleMute() {
+  if (isPlaybackMuted() || audio.volume === 0) {
+    if (audio.volume === 0) setVolume(lastAudibleVolume > 0 ? lastAudibleVolume : 0.8);
+    setPlaybackMuted(false);
+  } else {
+    lastAudibleVolume = audio.volume;
+    setPlaybackMuted(true);
+  }
+}
 function setVolume(v) {
   v = Math.min(1, Math.max(0, v));
+  if (v > 0) {
+    lastAudibleVolume = v;
+    if (isPlaybackMuted()) {
+      audio.muted = false;
+      liveVideo.muted = false;
+      video.muted = videoUsesSeparateAudio();
+    }
+  }
   audio.volume = v;
   video.volume = v;
   liveVideo.volume = v;
   const saved = +v.toFixed(2);
   clearTimeout(volumeSaveTimer);
   volumeSaveTimer = setTimeout(() => { volumeSaveTimer = 0; store.set('biu-volume', saved); }, 250);
-  $('volFill').style.width = (v * 100).toFixed(0) + '%';
-  $('volWave').style.opacity = v === 0 ? '0' : '1';
+  syncVolumeUi();
 }
 
 /* 通用滑条拖动（音量 / 背景模糊） */
@@ -6342,8 +6388,23 @@ function init() {
   video.addEventListener('play', activateSpectrum);
   syncToggleIcon();
 
-  // 音量：持久化 + 拖动
-  bindSlider($('volTrack'), setVolume);
+  // 音量：持久化 + 拖动 + 静音 + 滚轮微调
+  const volTrack = $('volTrack');
+  const ppVol = $('ppVol');
+  bindSlider(volTrack, setVolume);
+  volTrack.addEventListener('pointerdown', () => ppVol.classList.add('dragging'));
+  volTrack.addEventListener('pointerup', () => ppVol.classList.remove('dragging'));
+  volTrack.addEventListener('pointercancel', () => ppVol.classList.remove('dragging'));
+  volTrack.addEventListener('keydown', (e) => {
+    if (e.key === 'ArrowRight' || e.key === 'ArrowUp') { e.preventDefault(); setVolume(audio.volume + 0.05); }
+    else if (e.key === 'ArrowLeft' || e.key === 'ArrowDown') { e.preventDefault(); setVolume(audio.volume - 0.05); }
+  });
+  $('ppVolBtn').addEventListener('click', toggleMute);
+  ppVol.addEventListener('wheel', (e) => {
+    e.preventDefault();
+    setVolume(audio.volume + (e.deltaY < 0 ? 0.05 : -0.05));
+  }, { passive: false });
+  for (const media of [audio, video, liveVideo]) media.addEventListener('volumechange', syncVolumeUi);
   setVolume(store.get('biu-volume', 0.8));
 
   // 队列抽屉底部
