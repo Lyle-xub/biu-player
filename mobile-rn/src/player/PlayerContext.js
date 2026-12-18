@@ -50,6 +50,43 @@ const DISCOVERY_MODE_KEY = 'biu.discovery-recommend-mode';
 const PLAY_MODE_KEY = 'biu.play-mode';
 const PLAYBACK_SESSION_KEY = 'biu.playback-session';
 export const PLAY_MODES = ['loop', 'single', 'shuffle'];
+
+function shuffleArray(arr) {
+  for (let i = arr.length - 1; i > 0; i--) {
+    const j = Math.floor(Math.random() * (i + 1));
+    [arr[i], arr[j]] = [arr[j], arr[i]];
+  }
+  return arr;
+}
+function stepShuffleOrder(state, queue, cur, dir) {
+  const n = queue.length;
+  if (n <= 1) return 0;
+  if (state.queue !== queue || state.order.length !== n) {
+    const rest = [];
+    for (let i = 0; i < n; i++) if (i !== cur) rest.push(i);
+    shuffleArray(rest);
+    state.queue = queue;
+    state.order = cur >= 0 && cur < n ? [cur, ...rest] : rest;
+    state.pos = cur >= 0 && cur < n ? 0 : -1;
+  } else if (cur >= 0 && cur < n && state.order[state.pos] !== cur) {
+    const found = state.order.indexOf(cur);
+    if (found >= 0) state.pos = found;
+    else { state.queue = null; return stepShuffleOrder(state, queue, cur, dir); }
+  }
+  if (dir > 0) {
+    if (state.pos + 1 < n) return state.order[++state.pos];
+    const nextOrder = shuffleArray(Array.from({ length: n }, (_, i) => i));
+    if (nextOrder[0] === cur) {
+      const swap = 1 + Math.floor(Math.random() * (n - 1));
+      [nextOrder[0], nextOrder[swap]] = [nextOrder[swap], nextOrder[0]];
+    }
+    state.order = nextOrder;
+    state.pos = 0;
+    return state.order[0];
+  }
+  state.pos = state.pos > 0 ? state.pos - 1 : n - 1;
+  return state.order[state.pos];
+}
 export const RECOMMEND_MODES = ['music', 'all'];
 
 const PlayerContext = createContext(null);
@@ -94,7 +131,7 @@ export function PlayerProvider({ children }) {
   const queueSourceRef = useRef('');
   const [playMode, setPlayModeState] = useState('loop');
   const playModeEdited = useRef(false);
-  const shuffleHistory = useRef([]);
+  const shuffleState = useRef({ queue: null, order: [], pos: -1 });
   const [resolving, setResolving] = useState(false);
   const [sourcePending, setSourcePending] = useState(false);
   const [videoSource, setVideoSource] = useState(null);
@@ -298,7 +335,7 @@ export function PlayerProvider({ children }) {
     const canReuseMedia = !resolvingRef.current;
     if (autoplay) listeningRef.current?.start(t, { manual: !automatic, search: !automatic && searchPlaybackRef.current });
     searchPlaybackRef.current = false;
-    if (!keepShuffleHistory) shuffleHistory.current = [];
+    if (!keepShuffleHistory) shuffleState.current = { queue: null, order: [], pos: -1 };
     setQueue(list);
     setIndex(i);
     setResolving(true);
@@ -527,19 +564,18 @@ export function PlayerProvider({ children }) {
 
   const next = useCallback((automatic = false) => {
     if (!queue.length) return;
-    let target = (index + 1) % queue.length;
-    if (playMode === 'shuffle' && !isLive && queue.length > 1) {
-      // Pick any other entry; previous returns through the actual shuffle history.
-      target = (index + 1 + Math.floor(Math.random() * (queue.length - 1))) % queue.length;
-      shuffleHistory.current = [...shuffleHistory.current.slice(-99), index];
-    }
+    const target = playMode === 'shuffle' && !isLive && queue.length > 1
+      ? stepShuffleOrder(shuffleState.current, queue, index, 1)
+      : (index + 1) % queue.length;
     return playIndex(queue, target, true, automatic === true);
   }, [queue, index, playIndex, playMode, isLive]);
 
   const prev = useCallback(() => {
     if (!queue.length) return;
-    const previous = playMode === 'shuffle' && !isLive ? shuffleHistory.current.pop() : undefined;
-    return playIndex(queue, previous ?? (index - 1 + queue.length) % queue.length, true);
+    const target = playMode === 'shuffle' && !isLive && queue.length > 1
+      ? stepShuffleOrder(shuffleState.current, queue, index, -1)
+      : (index - 1 + queue.length) % queue.length;
+    return playIndex(queue, target, true);
   }, [queue, index, playIndex, playMode, isLive]);
 
   const togglePlay = useCallback(() => {
@@ -603,7 +639,7 @@ export function PlayerProvider({ children }) {
   const setPlayMode = useCallback((mode) => {
     if (!PLAY_MODES.includes(mode)) return;
     playModeEdited.current = true;
-    shuffleHistory.current = [];
+    shuffleState.current = { queue: null, order: [], pos: -1 };
     setPlayModeState(mode);
     persist(PLAY_MODE_KEY, mode);
   }, [persist]);
