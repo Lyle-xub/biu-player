@@ -1439,6 +1439,7 @@ const renderMode = () => {
 function cyclePlayMode() {
   const order = ['loop', 'one', 'shuffle'];
   playMode = order[(order.indexOf(playMode) + 1) % order.length];
+  resetShuffle();
   store.set('biu-playmode', playMode);
   savePlaybackSession();
   renderMode();
@@ -2822,18 +2823,66 @@ function syncLiveButtons() {
   $('liveDmLayer').classList.toggle('off', !liveDmOn);
 }
 
-function randIdx() {
-  let i = state.qi;
-  while (state.queue.length > 1 && i === state.qi) i = Math.floor(Math.random() * state.queue.length);
-  return i;
+const shuffleState = { queue: null, order: [], pos: -1 };
+function resetShuffle() {
+  shuffleState.queue = null;
+  shuffleState.order = [];
+  shuffleState.pos = -1;
+}
+function shuffleArray(arr) {
+  for (let i = arr.length - 1; i > 0; i--) {
+    const j = Math.floor(Math.random() * (i + 1));
+    [arr[i], arr[j]] = [arr[j], arr[i]];
+  }
+  return arr;
+}
+function syncShuffleOrder(queue, cur) {
+  const n = queue.length;
+  if (shuffleState.queue !== queue || shuffleState.order.length !== n) {
+    const rest = [];
+    for (let i = 0; i < n; i++) if (i !== cur) rest.push(i);
+    shuffleArray(rest);
+    shuffleState.queue = queue;
+    if (cur >= 0 && cur < n) {
+      shuffleState.order = [cur, ...rest];
+      shuffleState.pos = 0;
+    } else {
+      shuffleState.order = rest;
+      shuffleState.pos = -1;
+    }
+    return;
+  }
+  if (cur >= 0 && cur < n && shuffleState.order[shuffleState.pos] !== cur) {
+    const found = shuffleState.order.indexOf(cur);
+    if (found >= 0) shuffleState.pos = found;
+    else { shuffleState.queue = null; syncShuffleOrder(queue, cur); }
+  }
+}
+function shuffleStep(dir) {
+  const n = state.queue.length;
+  if (n <= 1) return 0;
+  syncShuffleOrder(state.queue, state.qi);
+  if (dir > 0) {
+    if (shuffleState.pos + 1 < n) return shuffleState.order[++shuffleState.pos];
+    const nextOrder = shuffleArray(Array.from({ length: n }, (_, i) => i));
+    if (nextOrder[0] === state.qi) {
+      const swap = 1 + Math.floor(Math.random() * (n - 1));
+      [nextOrder[0], nextOrder[swap]] = [nextOrder[swap], nextOrder[0]];
+    }
+    shuffleState.order = nextOrder;
+    shuffleState.pos = 0;
+    return shuffleState.order[0];
+  }
+  shuffleState.pos = shuffleState.pos > 0 ? shuffleState.pos - 1 : n - 1;
+  return shuffleState.order[shuffleState.pos];
 }
 function next(automatic = false, skipCount = 0) {
   if (!state.queue.length) return;
-  playIndex(playMode === 'shuffle' ? randIdx() : (state.qi + 1) % state.queue.length, automatic === true, skipCount);
+  playIndex(playMode === 'shuffle' ? shuffleStep(1) : (state.qi + 1) % state.queue.length, automatic === true, skipCount);
 }
 function prev() {
   if (!state.queue.length) return;
-  playIndex(playMode === 'shuffle' ? randIdx() : (state.qi - 1 + state.queue.length) % state.queue.length);
+  playIndex(playMode === 'shuffle' ? shuffleStep(-1) : (state.qi - 1 + state.queue.length) % state.queue.length);
 }
 function togglePlay() {
   const media = activeMedia();
