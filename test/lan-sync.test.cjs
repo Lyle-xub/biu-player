@@ -212,7 +212,13 @@ for (const file of ['renderer/app.js', 'web/src/legacy/controller.js']) {
     const incoming = library([song(2)]);
     listeners.library({ scope: '456', library: incoming, base: library([song(1)]) });
     assert.equal(context.likes[0].bvid, 'BV1');
-    listeners.library({ scope: '123', library: incoming, base: library([song(1)]) });
+    const before = library([song(1)]);
+    for (const payload of [before, incoming]) {
+      Object.defineProperty(payload, 'recommendation', {
+        get() { assert.fail('playlist reconciliation must not process the separately managed profile'); },
+      });
+    }
+    listeners.library({ scope: '123', library: incoming, base: before });
     assert.deepEqual(Array.from(context.likes, (s) => s.bvid), ['BV2']);
   });
 }

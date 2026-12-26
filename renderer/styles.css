@@ -62,14 +62,14 @@ body {
 /* ============ 启动遮罩 ============ */
 .boot-mask { position: fixed; inset: 0; z-index: 999; display: grid; place-items: center;
   align-content: center; gap: 18px; background: #141610;
-  transition: opacity .7s ease, visibility 0s linear .7s; }
-.boot-mask.done { opacity: 0; visibility: hidden; }
+  transition: opacity .22s ease, visibility 0s linear .22s; }
+.boot-mask.done { opacity: 0; visibility: hidden; pointer-events: none; }
 .boot-mask.done .boot-badge { transform: scale(1.09); }
-.boot-mask.done .boot-word { opacity: 0; transition: opacity .4s ease; }
+.boot-mask.done .boot-word { opacity: 0; transition: opacity .18s ease; }
 .boot-badge { position: relative; isolation: isolate; display: grid; place-items: center;
-  transition: transform .7s ease; }
+  transition: transform .22s ease; }
 .boot-logo { position: relative; width: 108px; height: 108px; display: block;
-  animation: boot-pop .85s cubic-bezier(.22,.61,.36,1) both; }
+  animation: boot-pop .18s cubic-bezier(.22,.61,.36,1) both; }
 .boot-glow { position: absolute; width: 300px; height: 300px; z-index: -1; pointer-events: none;
   background: radial-gradient(ellipse at center,
     rgba(248,124,160,.52) 0%, rgba(245,110,151,.44) 15%, rgba(241,96,143,.30) 30%,
@@ -78,7 +78,7 @@ body {
   filter: blur(22px); opacity: .72; will-change: transform, opacity;
   animation: boot-glow-breathe 4.6s ease-in-out infinite; }
 .boot-word { font-size: 11px; font-weight: 600; letter-spacing: .42em; text-indent: .42em;
-  color: rgba(255,255,255,.38); animation: boot-fade .9s ease .25s both; }
+  color: rgba(255,255,255,.38); animation: boot-fade .2s ease both; }
 @keyframes boot-pop { from { opacity: 0; transform: scale(.94) translateY(4px); } }
 @keyframes boot-glow-breathe {
   0%, 100% { opacity: .62; transform: scale(.96); }
@@ -238,7 +238,7 @@ body[data-player-sheet] .art-backdrop-drift { animation-play-state: paused; }
   width: calc((100% - 8px) / 3); border-radius: var(--r-pill); background: #fff;
   box-shadow: 0 5px 18px rgba(0,0,0,.28);
   transform: translate3d(0,0,0);
-  transition: transform .56s cubic-bezier(.2,1.18,.28,1), opacity .2s ease;
+  transition: transform .28s cubic-bezier(.22,.8,.24,1), opacity .18s ease;
 }
 #mainNav button {
   position: relative; z-index: 1; min-width: 96px;
@@ -682,11 +682,14 @@ body[data-player-sheet="exit"] .progress-pill { opacity: 0; pointer-events: none
 .btn-primary.danger:hover { background: #f26073; }
 .recommendation-loader {
   min-height: 46px; margin: 26px auto 0; display: grid; place-items: center;
-  color: var(--text-3); font-size: var(--fs-micro); letter-spacing: .12em;
-  opacity: .72; transition: opacity .2s ease;
+  padding: 0 24px; background: transparent; border: 0;
+  color: var(--text-3); font: inherit; font-size: var(--fs-micro); letter-spacing: .12em;
 }
-.recommendation-loader:not(.loading) { display: none; }
-.recommendation-loader.loading { opacity: 1; }
+.recommendation-loader:not(.loading):not(.retry) { display: none; }
+.recommendation-loader.retry {
+  color: var(--text-1); cursor: pointer; background: var(--fill-hover); border-radius: var(--r-pill);
+}
+.recommendation-loader.retry:hover { color: var(--accent); }
 /* 轮播卡胶囊与网格卡（.gcard .count）统一规格：10px 偏移 / 42px 高 / 30px 圆钮 / 13px 三角 */
 .card .count { position: absolute; right: 10px; bottom: 10px; width: min(116px, 55%); min-height: 42px;
   display: flex; align-items: center; gap: 8px; padding: 7px 10px 7px 7px; font-size: var(--fs-micro);
@@ -704,26 +707,27 @@ body[data-player-sheet="exit"] .progress-pill { opacity: 0; pointer-events: none
 
 .shelf {
   position: relative; height: 478px;
-  display: block; overflow: hidden; contain: layout style;
-  overscroll-behavior: contain; touch-action: none; cursor: grab;
-  perspective: 1100px;
+  display: block; overflow: clip; contain: layout paint style;
+  overscroll-behavior: contain; touch-action: pan-y pinch-zoom; cursor: grab;
 }
 .shelf::-webkit-scrollbar { display: none; }
 .card {
   position: absolute; top: 50%; left: 50%; width: clamp(270px, 30vw, 360px);
-  transform: translate3d(-50%, -50%, 0); /* JS 接管前的默认居中，避免首帧堆在边角 */
+  /* 百分比居中保持不变，手势只更新像素偏移和缩放。 */
+  translate: -50% -50%;
   border-radius: var(--r-card);
   background: transparent; border: 0; backdrop-filter: none; padding: 10px;
-  transition: transform .58s cubic-bezier(.2,.92,.24,1), opacity .42s ease,
-    filter .48s ease, box-shadow .45s ease;
+  transition: transform .32s cubic-bezier(.2,.92,.24,1), opacity .26s ease;
   /* 不能设 will-change：本机 Chromium GPU 合成下，will-change 祖先会让内部
      backdrop-filter（.count 胶囊）直接不渲染模糊；过渡期间浏览器会自动提升合成层 */
   cursor: pointer;
 }
 .card .cover { position: relative; isolation: isolate; border-radius: calc(var(--r-card) - 8px); overflow: hidden;
   box-shadow: 0 24px 58px rgba(0,0,0,.28), 0 0 0 1px rgba(255,255,255,.07);
-  transition: transform .5s var(--ease), box-shadow .45s ease; }
-.card:hover .cover { transform: scale(1.03);
+  transition: transform .24s var(--ease); }
+/* Moving cards pass under the pointer. Wait for them to settle before
+   painting a new hover shadow and scaling the artwork a second time. */
+.shelf:not(.dragging):not(.moving) .card:hover .cover { transform: scale(1.03);
   box-shadow: 0 30px 68px rgba(0,0,0,.36), 0 0 0 1.5px rgba(255,255,255,.5); }
 .card .cover svg { display: block; width: 100%; height: auto; }
 .card h3 { font-size: var(--fs-card); font-weight: 600; letter-spacing: .02em;
@@ -731,13 +735,16 @@ body[data-player-sheet="exit"] .progress-pill { opacity: 0; pointer-events: none
 .card p { font-size: var(--fs-caption); color: var(--text-3); letter-spacing: .1em;
   margin: 0 var(--sp-2) var(--sp-2); }
 .card.main, .card.side, .card.far { width: clamp(270px, 30vw, 360px); }
-.shelf .card.is-active { box-shadow: none; }
+.shelf .card.is-active { z-index: 1; }
 .shelf .card:focus-visible { outline: 2px solid rgba(255,255,255,.72); outline-offset: 7px; }
 .shelf.dragging { cursor: grabbing; user-select: none; }
 .shelf.dragging .card { pointer-events: none; }
 .shelf.positioning .card, .shelf.dragging .card { transition: none; }
+@media (prefers-reduced-motion: reduce) {
+  .shelf .card, .shelf .card .cover { transition: none; }
+}
 
-.shelf-meta { text-align: center; margin-top: var(--sp-2); }
+.shelf-meta { text-align: center; margin-top: var(--sp-2); contain: layout style; }
 .shelf-meta h2 { font-size: 28px; font-weight: 700; letter-spacing: .14em; margin-bottom: var(--sp-2); }
 .shelf-meta p { font-size: var(--fs-caption); color: var(--text-2); letter-spacing: .22em; }
 .shelf-meta p i { font-style: normal; margin: 0 var(--sp-2); opacity: .5; }
@@ -1514,6 +1521,11 @@ body.is-media-loading #ppToggle::after { border-color: rgba(23,24,16,.24); borde
 body[data-view="playing"]:not(.video-on):not(.live-on) .np-cover,
 body[data-view="playing"]:not(.video-on):not(.live-on) .np-cover svg,
 body[data-view="playing"]:not(.video-on):not(.live-on) .np-cover img { animation-play-state: running; }
+/* The sheet supplies the motion during entry/exit. Hold the existing cover
+   pose and marquee so the compositor can reuse them for the whole slide. */
+body[data-player-sheet] .view-playing .np-cover,
+body[data-player-sheet] .view-playing .np-cover :is(img, svg),
+body[data-player-sheet] .hot-comment .hot-comment-text.scrolling { animation-play-state: paused !important; }
 @keyframes cover-float {
   0% { transform: translate3d(-17px, calc(-50% + 17px), 0) rotate(-.62deg); }
   38% { transform: translate3d(14px, calc(-50% - 20px), 0) rotate(.66deg); }

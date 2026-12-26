@@ -1,5 +1,5 @@
 import React, { useDeferredValue, useLayoutEffect, useEffect, useMemo, useRef, useState } from 'react';
-import { useSlice } from '../store.js';
+import { useSlice, useViewActive } from '../store.js';
 import { TrackList } from './TrackList.jsx';
 
 /* 默认封面：原 shell 骨架里 plCover 的 lk2 渐变爱心（旧版 DEFAULT_PL_COVER 的来源） */
@@ -28,8 +28,7 @@ const emptyTracks = [];
  * plTitleEdit/plDescEdit 的 value 回填 / focus / keydown 仍由 controller 经 $() 管理，
  * 显隐（hidden）与 editing class 由组件按 slice.editing 渲染。 */
 export default function PlaylistView() {
-  const view = useSlice('view');
-  const active = !view || view === 'playlist';
+  const active = useViewActive('playlist');
   const pl = useSlice('playlist', active);
   const editing = !!(pl && pl.editing);
   const A = window.biuActions;

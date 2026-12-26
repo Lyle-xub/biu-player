@@ -12,7 +12,7 @@ function readJsonStore(file, fallback) {
 
 // One writer per file. Background writes stage asynchronously; publication and
 // the revision check occur together so a queued write cannot replace a flush.
-function createStoreWriter(file, read, { delay = 300, onError = () => {} } = {}) {
+function createStoreWriter(file, read, { delay = 300, onError = () => {}, encodeAsync } = {}) {
   let revision = 0, saved = 0, timer = null, writing = false, retries = 0;
   const names = base => [file + base, file + '.bak' + base];
   const destinations = [file, file + '.bak'];
@@ -44,7 +44,8 @@ function createStoreWriter(file, read, { delay = 300, onError = () => {} } = {})
     const staged = names('.background.tmp');
     let published = false;
     try {
-      const data = encode();
+      const data = encodeAsync ? await encodeAsync(read() ?? null) : encode();
+      if (writingRevision !== revision) return;
       // Wait for both writes even if one fails, so there are no outstanding
       // users of the staging files when the next write starts.
       const results = await Promise.allSettled(staged.map(name => fs.promises.writeFile(name, data)));

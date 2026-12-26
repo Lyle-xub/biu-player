@@ -69,6 +69,94 @@ test('paused slice subscriptions refresh on activation and never expose the prev
   await act(async () => tree.unmount());
 });
 
+test('switching desktop pages reuses rendered playlist cards until their own data changes', async () => {
+  let coverRenders = 0, tree;
+  const window = { biuActions: {}, coverSVG() { coverRenders++; return '<svg></svg>'; } };
+  const load = modules(window), { publish } = load('store.js');
+  const { GridMy } = load('views/LibraryGrids.jsx');
+  const playlists = Array.from({ length: 60 }, (_, i) => ({ id: i + 1, title: '歌单' + i, count: i, seed: i + 20 }));
+  await act(async () => {
+    publish('lib.my', { playlists, likesCount: 1 });
+    tree = create(React.createElement(GridMy));
+  });
+  const firstRender = coverRenders;
+  assert.ok(firstRender >= playlists.length);
+  for (const page of ['fav', 'radio', 'search', 'library', 'playlist']) {
+    await act(async () => publish('view', page));
+  }
+  assert.equal(coverRenders, firstRender, 'navigation alone must never rebuild the covers');
+  await act(async () => {
+    for (let i = 2; i < 10; i++) publish('lib.my', { playlists, likesCount: i });
+  });
+  assert.equal(coverRenders, firstRender, 'hidden updates are deferred');
+  await act(async () => publish('view', 'library'));
+  assert.equal(coverRenders, firstRender, 'returning updates only the likes counter');
+  assert.equal(tree.root.findByProps({ id: 'gcardLike' }).props.meta, '9 首歌曲');
+  await act(async () => tree.unmount());
+});
+
+test('playlist snapshots track edits and card actions resolve the latest object and index', async () => {
+  const opened = [], deleted = [], counter = {};
+  const window = { biuActions: {}, coverSVG: (seed) => `<svg id="${seed}"></svg>` };
+  const load = modules(window), { publish, peek } = load('store.js');
+  const { GridMy } = load('views/LibraryGrids.jsx');
+  const source = fs.readFileSync(path.resolve(__dirname, '../web/src/legacy/controller.js'), 'utf8');
+  const ctx = vm.createContext({
+    publish, peek, $: () => counter, likes: [],
+    customPlaylists: [
+      { id: 1, title: 'One', tracks: [] },
+      { id: 2, title: 'Two', tracks: [{ pic: 'a' }, { pic: 'b' }] },
+    ],
+    openPlaylist: (pl) => opened.push(pl),
+    openPlDialog: (mode, index) => deleted.push([mode, index]),
+  });
+  vm.runInContext(source.slice(source.indexOf('function customPlaylistDetail('),
+    source.indexOf('/* ---------- 歌单库 ---------- */')), ctx);
+  window.biuActions.activateCustomPlaylist = ctx.activateCustomPlaylist;
+  const redraw = () => act(async () => ctx.renderMyPlaylists());
+  let tree;
+  await act(async () => { ctx.renderMyPlaylists(); tree = create(React.createElement(GridMy)); });
+  const card = i => tree.root.findByProps({ 'data-cpi': i });
+  const remove = el => el.findByProps({ className: 'pl-del' }).props.onClick({ stopPropagation() {} });
+  const original = peek('lib.my').playlists;
+  assert.equal(counter.textContent, '4 个');
+  ctx.likes.push({ bvid: 'BV1' });
+  await redraw();
+  assert.equal(peek('lib.my').playlists, original);
+  const pl = ctx.customPlaylists[1];
+  pl.title = 'Renamed';
+  pl.tracks.reverse();
+  await redraw();
+  assert.equal(peek('lib.my').playlists[0], original[0]);
+  assert.equal(card(1).findByType('h4').props.children, 'Renamed');
+  assert.equal(card(1).findByType('img').props.src, 'b');
+  pl.cover = 'custom';
+  pl.tracks.pop();
+  await redraw();
+  const image = card(1).findByType('img').props;
+  assert.equal(image.src, 'custom');
+  assert.equal(image.loading, 'lazy');
+  assert.equal(image.decoding, 'async');
+  assert.equal(card(1).findByType('p').props.children, '1 首歌曲');
+  const before = peek('lib.my');
+  ctx.customPlaylists[1] = { ...pl, desc: 'synced', tracks: [{ pic: 'new' }] };
+  await redraw();
+  assert.equal(peek('lib.my'), before, 'a sync with unchanged card details can reuse the rendered snapshot');
+  card(1).props.onClick();
+  assert.equal(opened[0].desc, 'synced');
+  assert.equal(opened[0].tracks[0].pic, 'new');
+  const obsolete = card(0).props.onClick;
+  ctx.customPlaylists.shift();
+  remove(card(1));
+  assert.deepEqual(deleted, [['delete', 0]], 'an action before commit resolves the new index');
+  await redraw();
+  assert.equal(counter.textContent, '3 个');
+  assert.equal(card(0).findByType('h4').props.children, 'Renamed');
+  obsolete();
+  assert.equal(opened.length, 1, 'a stale click cannot open another playlist');
+  await act(async () => tree.unmount());
+});
+
 test('settings editor and status subscriptions are active only while the settings panel is open', async () => {
   const calls = { profile: 0, profileStops: 0, updates: 0, updateStops: 0, cloud: [] };
   const window = {
@@ -180,4 +268,36 @@ test('controller panel changes publish matching visibility after changing body c
   context.openPanel('settings'); assert.deepEqual([...classes], ['panel-settings']);
   context.closePanel(); assert.equal(values.get('panel'), null);
   context.openPanel('other'); assert.equal(values.get('panel'), null);
+});
+
+test('appending recommendation batches leaves prior cards intact and clicking them uses the entire updated queue', async () => {
+  const covers = [], played = [];
+  const window = { coverSVG(seed) { covers.push(seed); return '<svg></svg>'; },
+    biuActions: { setQueue(tracks, _name, index) { played.push([tracks.length, index]); } } };
+  const load = modules(window), { publish, peek } = load('store.js');
+  const { GridRec } = load('views/LibraryGrids.jsx');
+  const source = fs.readFileSync(path.resolve(__dirname, '../web/src/legacy/controller.js'), 'utf8');
+  const start = source.indexOf('function renderRecommendationCards(');
+  const end = source.indexOf('const recommendationFeed =', start);
+  const state = { recommendations: [] };
+  const append = vm.runInNewContext(source.slice(start, end) + '\nrenderRecommendationCards', { state, publish, peek });
+  let tree;
+  const page = (first) => Array.from({ length: 20 }, (_, i) =>
+    ({ bvid: 'BV' + (i + first), title: '推荐' + (i + first), seed: i + first }));
+  await act(async () => {
+    state.recommendations.push(...page(1));
+    append(0);
+    tree = create(React.createElement(GridRec));
+  });
+  const firstBatch = peek('lib.rec').batches[0];
+  const firstCard = tree.root.findByProps({ 'data-ri': 0 });
+  assert.equal(covers.length, 20);
+  await act(async () => { state.recommendations.push(...page(21)); append(20); });
+  assert.equal(peek('lib.rec').batches[0], firstBatch);
+  assert.equal(covers.length, 40);
+  assert.equal(tree.root.findByProps({ 'data-ri': 0 }), firstCard);
+  firstCard.props.onClick();
+  tree.root.findByProps({ 'data-ri': 32 }).props.onClick();
+  assert.deepEqual(played, [[40, 0], [40, 32]]);
+  await act(async () => tree.unmount());
 });

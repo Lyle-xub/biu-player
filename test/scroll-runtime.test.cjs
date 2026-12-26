@@ -25,7 +25,7 @@ function harness(file) {
   };
   document.querySelector = () => view;
   const ctx = vm.createContext({
-    document, state: { current: {} }, media, videoOn: false, deskLyricOn: false,
+    window: {}, document, state: { current: {} }, media, videoOn: false, deskLyricOn: false,
     videoModeOn: () => ctx.videoOn, activeMedia: () => media, lyricOffsetOf: () => 0,
     lyrics: [{ from: 0, text: '第一行' }, { from: 4, text: '第二行' }, { from: 8, text: '第三行' }],
     lastLi: -1, lyricVisualsDirty: true, lyricRailRendered: false, monetLineStates: new Map(), lyricManualAnchor: null,
@@ -53,6 +53,10 @@ function harness(file) {
     spectrumSignals: new Float64Array(112),
     spectrumPainter: { draw(levels, signals) { calls.spectrum.push({ levels: Array.from(levels), signals: Array.from(signals) }); } },
   });
+  vm.runInContext(fs.readFileSync(path.join(__dirname, '../renderer/recommendation-feed.js'), 'utf8'), ctx);
+  ctx.recommendationFeed = {
+    bind: (target) => ctx.window.BiuRecommendationFeed.bindScroll(target, ctx.$('recLoader'), ctx.loadMoreRecommendations),
+  };
   vm.runInContext(
     extract('function lyricVisualsVisible()', '\n}') + '\n}\n' +
     extract('function syncLyric(force)', '/* ---------- 桌面歌词') +
@@ -64,6 +68,28 @@ function harness(file) {
 }
 
 for (const file of ['renderer/app.js', 'web/src/legacy/controller.js']) {
+  test(`${file}: a moving sheet holds lyric DOM and spectrum work but keeps the segment clock and resumes at the newest line`, () => {
+    const h = harness(file);
+    h.document.body.dataset.view = 'playing';
+    h.document.body.dataset.playerSheet = 'enter';
+    h.ctx.syncLyric(true);
+    h.ctx.schedulePlaybackFrame();
+    assert.equal(h.rafs.length, 0);
+    assert.equal(h.calls.rail || 0, 0);
+    h.ctx.state.current.segment = { from: 0, to: 8 };
+    h.ctx.schedulePlaybackFrame();
+    h.media.currentTime = 7.96;
+    h.rafs.shift()(100);
+    assert.equal(h.calls.boundaries, 1);
+    assert.equal(h.calls.analyser, 0);
+    assert.equal(h.calls.dom, 0);
+    h.ctx.state.current.segment = null;
+    delete h.document.body.dataset.playerSheet;
+    h.ctx.schedulePlaybackFrame();
+    h.rafs.shift()(116);
+    assert.deepEqual(h.calls.scrolls, [{ index: 2, immediate: true }]);
+  });
+
   test(`${file}: hidden lyrics perform no DOM work; returning refreshes even the same line`, () => {
     const h = harness(file);
     for (let i = 0; i < 120; i++) h.ctx.syncLyric();

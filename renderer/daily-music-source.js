@@ -37,7 +37,8 @@
         ? v.duration.split(':').reduce((a, b) => a * 60 + (Number(b) || 0), 0)
         : Number(v.duration) || 0;
       return {
-        bvid: v.bvid, aid: v.aid, mid: v.mid,
+        bvid: v.bvid, aid: v.aid || v.id, mid: v.mid,
+        ...(Number.isSafeInteger(Number(v.cid)) && Number(v.cid) > 0 ? { cid: Number(v.cid) } : {}),
         title: decodeEntities(String(v.title || '').replace(/<[^>]*>/g, '')),
         duration: Number.isFinite(parsedDur) && parsedDur > 0 ? parsedDur : 0,
         tid: Number(v.typeid || v.tid) || 0, up: v.author || '',

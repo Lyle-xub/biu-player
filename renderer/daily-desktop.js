@@ -245,7 +245,11 @@
     mountPage();
     host.addEventListener('error', imageError, true); document.addEventListener('keydown', keyboard, true);
     const unsubscribe = manager.subscribe(render); render();
-    const refresh = () => manager.generateDaily().catch(() => {});
+    const refreshDaily = () => { if (!disposed) manager.generateDaily().catch(() => {}); };
+    const refresh = () => {
+      if (root.BiuPlayerSheetMotion?.afterMotion) root.BiuPlayerSheetMotion.afterMotion(refreshDaily);
+      else refreshDaily();
+    };
     root.addEventListener('focus', refresh);
     const timer = setTimeout(refresh, 3000);
     const dispose = () => {

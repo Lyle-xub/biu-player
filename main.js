@@ -605,6 +605,7 @@ app.whenReady().then(() => {
      之前存在 Chromium localStorage，渲染进程被强杀导致 leveldb 损坏时
      Chromium 会整库删除重建，数据全丢。改为 userData 下独立 JSON：
      写临时文件再原子替换 + .bak 冗余，崩溃也不会留半个文件。 */
+  const computeSync = createDesktopSyncCompute();
   const { createStoreWriter, readJsonStore } = require('./desktop-store');
   const storeFile = path.join(app.getPath('userData'), 'biu-store.json');
   const playbackFile = path.join(app.getPath('userData'), 'biu-playback.json');
@@ -619,7 +620,13 @@ app.whenReady().then(() => {
     return playbackCache;
   };
   const reportStoreError = error => console.warn('本地数据保存失败:', error.code || error.message);
-  const storeWriter = createStoreWriter(storeFile, readBiuStore, { onError: reportStoreError });
+  // A recommendation or listening update rewrites the library, including all
+  // playlist artwork. Keep its JSON and UTF-8 conversion off the IPC thread.
+  // Explicit transactions and the final quit flush still commit synchronously.
+  const storeWriter = createStoreWriter(storeFile, readBiuStore, {
+    onError: reportStoreError,
+    encodeAsync: value => computeSync('encodeStore', value).catch(() => Buffer.from(JSON.stringify(value))),
+  });
   const playbackWriter = createStoreWriter(playbackFile, readPlayback, { onError: reportStoreError });
   const flushBiuStore = () => storeWriter.flush();
   const scheduleBiuStoreWrite = () => storeWriter.changed();
@@ -677,7 +684,6 @@ app.whenReady().then(() => {
   }
   let lanScope = '';
   let lanEnabled = savedSync['biu-lan-auto'] !== false;
-  const computeSync = createDesktopSyncCompute();
   const readSyncLibrary = createSyncLibraryReader(readBiuStore);
   const writeSyncLibrary = (scope, library, base) => {
       library = require('./renderer/library-sync').normalize(library, { discovery: false });

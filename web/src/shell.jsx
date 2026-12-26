@@ -123,7 +123,7 @@ function ViewLibrary() {
         <section className="sec">
           <h2>为你推荐<small id="recSource">B 站个性化音乐信息流</small></h2>
           <GridRec />
-          <div className="recommendation-loader" id="recLoader">向下滚动加载更多</div>
+          <button className="recommendation-loader" id="recLoader" type="button" aria-live="polite">向下滚动加载更多</button>
         </section>
       </section>
     </>

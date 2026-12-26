@@ -109,10 +109,10 @@ test('desktop and browser-server adapters use definitive status, preserve outage
 test('both desktop renderers reject stale account buckets without waiting for the feed', async t => {
   for (const file of ['renderer/app.js', 'web/src/legacy/controller.js']) await t.test(file, async () => {
     const source = fs.readFileSync(path.join(__dirname, '..', file), 'utf8');
-    const start = source.indexOf('async function loadBuckets() {');
+    const start = source.indexOf('async function loadBuckets(');
     const end = source.indexOf('\nfunction renderAuth', start);
     const guest = deferred();
-    const context = { api: { hasBridge: true },
+    const context = { api: { hasBridge: true }, withTimeout: promise => promise,
       window: { bili: { lanSyncStop: async () => {}, lanSyncConfigure: async () => {},
         storeGet: async key => key === 'biu-likes' ? guest.promise : [{ key }], storeSet() {} } },
       localStorage: { getItem: () => null, setItem() {} },

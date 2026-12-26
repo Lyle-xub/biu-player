@@ -325,3 +325,27 @@ test('streamed daily progress persists exposure without recomputing the complete
   assert.equal(disk.daily.shownSongs.length, new Set(result.tracks.flatMap(D.songKeys)).size);
   assert.deepEqual(disk, R.normalize(disk), 'the final sync snapshot remains fully normalized');
 });
+
+test('desktop background generation checkpoints each new prefix, skips empty batches and retains listening history on outage', async t => {
+  immediateSlots(t);
+  const event = { id: 'listen', at: Date.now(), seconds: 100, track: track('prior') };
+  const initial = catalogProfile();
+  initial.daily = D.feedback(initial.daily, event);
+  const partial = [], final = [];
+  let videos = 0;
+  const manager = R.createManager({
+    read: async () => initial, getLikes: () => [], backgroundDaily: () => true,
+    write: value => final.push(value), writeBackground: value => partial.push(value),
+    get: async url => url.includes('/search/type') && ++videos > 3 ? { status: 412, body: '' } : catalogGet(url),
+  });
+  t.after(() => manager.dispose());
+  const entry = await manager.generateDaily();
+  assert.match(entry.error, /412/);
+  assert.deepEqual(partial.map(v => D.current(v.daily).tracks.length), [0, 3]);
+  assert.equal(partial[0].daily.events, partial[1].daily.events);
+  assert.equal(final.length, 1);
+  assert.equal(final[0].daily.events[0].seconds, 100);
+  assert.deepEqual(final[0].daily.shown, partial[1].daily.shown);
+  assert.equal(D.current(final[0].daily).tracks.length, 3);
+  assert.equal(D.current(final[0].daily).complete, false);
+});

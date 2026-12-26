@@ -114,10 +114,10 @@ function recommendationToTrack(item, detail) {
     duration: Number(item.duration || detail.duration || 0),
     pic: absImg(item.pic || detail.pic) || '',
     mid: item.owner?.mid || detail.owner?.mid || 0,
-    tid: detail.tid,
+    tid: Number(detail.tid || detail.typeid) || 0,
     tags: detail.tags || (typeof item.tag === 'string' ? item.tag.split(',') : []),
     desc: String(detail.desc || item.description || '').slice(0, 1500),
-    tname: detail.tname || '',
+    tname: detail.tname || detail.typename || '',
     recommendationReason: item.rcmd_reason && item.rcmd_reason.content || '',
     stat: item.stat || detail.stat || null,
   };
@@ -176,12 +176,13 @@ async function jget(url, opts) {
   const timeoutMs = (opts && opts.timeout) || 8000;
   let ipcOpts;
   if (opts) {
-    const { signal: _s, timeout: _t, retry: _r, detailConcurrency: _dc, ...rest } = opts;
+    // AbortSignal 和推荐调度回调只属于渲染进程。函数传给 ipcRenderer.invoke 会导致整页请求在发送前失败。
+    const { signal: _s, timeout: _t, retry: _r, detailConcurrency: _dc, shouldStop: _stop, ...rest } = opts;
     if (Object.keys(rest).length) ipcOpts = rest;
   }
   // IPC/网络偶发不返回时必须主动结束；否则 videoManifest 会缓存永久 pending 的 Promise。
   const req = ipcOpts ? window.bili.get(url, ipcOpts) : window.bili.get(url);
-  const r = await withApiAbort(withApiTimeout(req, timeoutMs), signal);
+  const r = await withApiTimeout(withApiAbort(req, signal), timeoutMs);
   if (r.status !== 200) throw Object.assign(new Error(r.status === -1 ? (r.body || '网络连接失败') : 'HTTP ' + r.status), { status: r.status });
   const d = JSON.parse(r.body);
   if (d.code !== 0) throw Object.assign(new Error(d.message || ('code ' + d.code)), { code: d.code });
@@ -211,7 +212,8 @@ function readViewCache(bvid) {
 }
 
 function writeViewCache(bvid, data) {
-  if (!bvid || !data || (!data.cid && !data.bvid)) return;
+  if (!bvid || !data || (data.bvid && data.bvid !== bvid)
+      || !Number.isSafeInteger(Number(data.cid)) || Number(data.cid) <= 0) return;
   viewCache.delete(bvid);
   viewCache.set(bvid, { time: Date.now(), data });
   if (viewCache.size > 240) viewCache.delete(viewCache.keys().next().value);
@@ -275,7 +277,8 @@ async function fetchBackgroundView(bvid, opts = {}) {
       throw Object.assign(new Error('HTTP 412'), { status: 412 });
     }
     const detail = await jget('https://api.bilibili.com/x/web-interface/view?bvid=' + encodeURIComponent(bvid), opts);
-    writeViewCache(bvid, detail);
+    // A playback lookup may have refreshed the CID while this request ran.
+    if (!viewPending.has(bvid) && !readViewCache(bvid)) writeViewCache(bvid, detail);
     return detail;
   } catch (error) {
     if (error && (error.status === 412 || error.status === 429)) {
@@ -417,7 +420,8 @@ function audioAddresses(data, quality) {
     const alternate = quality === 0 ? audios[0] : audios[1];
     if (alternate && alternate !== primary) pushItem(alternate);
   }
-  pushItem(data.durl?.[0]);
+  // Each durl is a consecutive segment, never a backup of the previous one.
+  if (data.durl?.length === 1) pushItem(data.durl[0]);
   return out.slice(0, 6);
 }
 
@@ -434,8 +438,11 @@ async function resolvePlayResponse(query, select) {
       const result = select(data);
       // Bilibili can return code=0 with only v_voucher and no streams.
       if (result) return result;
-      failure = new Error('播放接口未返回可用媒体，请稍后重试');
-    } catch (error) { failure = error; }
+      failure = Object.assign(new Error('播放接口未返回可用媒体，请稍后重试'), { emptyMedia: true });
+    } catch (error) {
+      if ([-10403, 62002, 62004, 62012, 19002003].includes(Number(error.code))) throw error;
+      failure = error;
+    }
   }
   throw failure || new Error('无法获取播放地址');
 }
@@ -1030,7 +1037,7 @@ const api = {
 
   coverUrl: optimizedCoverUrl,
 
-  // 音乐区排行（首页推荐流不可用时的兜底列表，与手机端一致支持匿名 -352 回退）
+  // 独立热榜入口。仅已确认未登录时可用作首页推荐的兜底列表。
   async ranking(options = {}) {
     if (!hasBridge) return mockTracks();
     const rid = options.music === false ? 0 : 3;
@@ -1171,12 +1178,12 @@ const api = {
     if (!hasBridge) return mockTracks().slice(0, limit);
     const target = Math.max(1, Number(limit) || 30);
     const pageSize = 30;
-    const maxPages = Math.max(1, Number(opts.maxPages) || 12);
+    const maxPages = Math.max(1, Number(opts.maxPages) || 6);
     const music = mode !== 'all';
     const seen = new Set(Array.isArray(opts.exclude) ? opts.exclude : []);
     const result = [];
     let cursor = Math.max(0, Number(freshIdx) || 0);
-    let attempts = 0, metadataFailures = 0, stopped = false, timedOut = false;
+    let attempts = 0, metadataFailures = 0, stopped = false, timedOut = false, failure;
     const externalSignal = opts.signal;
     const localListeners = new Set();
     const pagesSignal = {
@@ -1191,7 +1198,7 @@ const api = {
       localListeners.clear();
     };
     if (externalSignal) externalSignal.addEventListener('abort', abortPages, { once: true });
-    const deadline = setTimeout(() => { timedOut = true; abortPages(); }, opts.deadlineMs || 18000);
+    const deadline = setTimeout(() => { timedOut = true; abortPages(); }, opts.deadlineMs || 10000);
 
     const relatedSeeds = new Set();
     const relatedTasks = [];
@@ -1208,19 +1215,24 @@ const api = {
       opts.onBatch?.(chunk);
     };
     const append = (items) => {
-      if (pagesSignal.aborted || !Array.isArray(items) || !items.length) return;
+      if (pagesSignal.aborted || !Array.isArray(items) || !items.length) return [];
       const fresh = [];
       for (const track of items) {
-        if (!track?.bvid || seen.has(track.bvid)) continue;
+        if (!track?.bvid || seen.has(track.bvid) || opts.isChartItem?.(track)) continue;
         seen.add(track.bvid);
         result.push(track);
         fresh.push(track);
       }
-      if (!fresh.length || !opts.onBatch) return;
-      pendingEmit.push(...fresh);
-      // 首批立即提交保证零延迟出图；后续增量合并成小批（>=6 条或 60ms），避免滚动中频繁重渲染。
-      if (!hasEmitted || pendingEmit.length >= 6) flushEmit();
-      else if (!emitTimer) emitTimer = setTimeout(flushEmit, 60);
+      if (!fresh.length) return fresh;
+      if (opts.onBatch) {
+        pendingEmit.push(...fresh);
+        // 首批立即提交，后续合并小批，滚动时减少重绘。
+        if (!hasEmitted || pendingEmit.length >= 6 || result.length >= target) flushEmit();
+        else if (!emitTimer) emitTimer = setTimeout(flushEmit, 60);
+      }
+      // 当前批已够显示就释放分页锁，不必等另一个慢请求或仍在排队的详情。
+      if (result.length >= target) abortPages();
+      return fresh;
     };
     const fetchRelated = async (bvid) => {
       try {
@@ -1231,7 +1243,7 @@ const api = {
       } catch { /* 可选相关扩展失败不影响主信息流 */ }
     };
     const enqueueRelatedSeeds = (bvids, maxSeeds = 3) => {
-      if (pagesSignal.aborted || !Array.isArray(bvids)) return;
+      if (!music || pagesSignal.aborted || !Array.isArray(bvids)) return;
       for (const bvid of bvids) {
         if (relatedSeeds.size >= maxSeeds || result.length >= target) break;
         if (!bvid || relatedSeeds.has(bvid)) continue;
@@ -1240,9 +1252,8 @@ const api = {
       }
     };
     const appendRecommendations = (items) => {
-      append(items);
-      if (pagesSignal.aborted || !Array.isArray(items) || !items.length) return;
-      enqueueRelatedSeeds(items.map((item) => item?.bvid), 3);
+      const fresh = append(items);
+      if (fresh.length) enqueueRelatedSeeds(fresh.map(item => item.bvid), 3);
     };
     const fetchPage = async () => {
       const page = cursor++;
@@ -1262,6 +1273,7 @@ const api = {
         appendRecommendations(items);
       } catch (err) {
         if (pagesSignal.aborted) return;
+        failure = err;
         if (err && (err.status === 412 || err.status === 429)) {
           stopped = true;
           if (music && Array.isArray(opts.seedBvids) && opts.seedBvids.length) {
@@ -1277,8 +1289,11 @@ const api = {
         await fetchPage();
       }
     };
+    // 分区字段缺失时，详情需要逐条限速。只用用户自己的种子并行补充，避免等到整页超时。
+    const seedTimer = music && opts.seedBvids?.length
+      ? setTimeout(() => enqueueRelatedSeeds(opts.seedBvids, 2), 500) : null;
     try {
-      const workerCount = music ? 2 : 3;
+      const workerCount = music ? 2 : 1;
       await Promise.all(Array.from({ length: workerCount }, () => worker()));
       // 音乐模式下若主推流命中稀少且已有外部音乐种子，补一次相关视频扩展（自带 tid/cid，零 view 请求）。
       if (music && !pagesSignal.aborted && result.length < target && Array.isArray(opts.seedBvids) && opts.seedBvids.length) {
@@ -1287,11 +1302,13 @@ const api = {
       if (!pagesSignal.aborted && relatedTasks.length) await Promise.all(relatedTasks);
       flushEmit();
     } finally {
+      if (seedTimer) clearTimeout(seedTimer);
       if (emitTimer) { clearTimeout(emitTimer); emitTimer = null; }
       clearTimeout(deadline);
       if (externalSignal) externalSignal.removeEventListener('abort', abortPages);
     }
     if (timedOut && !result.length) throw new Error('首页推荐请求超时，请重试');
+    if (failure && !result.length) throw failure;
     return result;
   },
 
@@ -1486,6 +1503,14 @@ const api = {
     return { list, offset: data.offset || '', hasMore: !!data.has_more };
   },
 
+  async pageList(bvid) {
+    return jget('https://api.bilibili.com/x/player/pagelist?bvid=' + encodeURIComponent(bvid), { timeout: 5000 });
+  },
+
+  async viewByAid(aid) {
+    return jget('https://api.bilibili.com/x/web-interface/view?aid=' + encodeURIComponent(aid), { timeout: 5000 });
+  },
+
   // 视频详情：cid / aid / pic / owner / pages / stat（同 bvid 并发去重 + 短时 LRU 缓存，force 可强制刷新；
   // 极少数 412/429 风控时回退 /x/player/pagelist 保证 cid 解析不断链）
   async view(bvid, opts = {}) {
@@ -1494,36 +1519,46 @@ const api = {
       const cached = readViewCache(bvid);
       if (cached) return cached;
       if (viewPending.has(bvid)) return viewPending.get(bvid);
-    }
+    } else viewCache.delete(bvid);
     const req = (async () => {
       try {
         const detail = await jget('https://api.bilibili.com/x/web-interface/view?bvid=' + encodeURIComponent(bvid));
-        writeViewCache(bvid, detail);
+        if (viewPending.get(bvid) === req) writeViewCache(bvid, detail);
         return detail;
       } catch (err) {
         if (err && (err.status === 412 || err.status === 429)) {
-          const pages = await jget('https://api.bilibili.com/x/player/pagelist?bvid=' + encodeURIComponent(bvid)).catch(() => null);
+          const pages = await api.pageList(bvid).catch(() => null);
           if (Array.isArray(pages) && pages[0]?.cid) {
             const fallback = { bvid, cid: pages[0].cid, duration: pages[0].duration || 0, pages };
-            writeViewCache(bvid, fallback);
             return fallback;
           }
         }
         throw err;
       }
     })().finally(() => { if (viewPending.get(bvid) === req) viewPending.delete(bvid); });
-    if (!opts?.force) viewPending.set(bvid, req);
+    viewPending.set(bvid, req);
     return req;
   },
 
   // 播放地址候选（已按 CDN 稳定性排序：优先 bilivideo，Akamai 置后，并保留备选音轨与 durl 兜底）
-  async playUrls(bvid, cid, quality = 1) {
+  async playUrls(bvid, cid, quality = 1, refreshed = false) {
     if (!hasBridge) return [];
-    const q = `bvid=${encodeURIComponent(bvid)}&cid=${encodeURIComponent(cid)}&fnval=16&fourk=1`;
-    return resolvePlayResponse(q, (data) => {
-      const urls = audioAddresses(data, quality);
-      return urls.length ? urls : null;
-    });
+    const identity = `bvid=${encodeURIComponent(bvid)}&cid=${encodeURIComponent(cid)}`;
+    try {
+      return await resolvePlayResponse(identity + '&fnval=16&fourk=1', (data) => {
+        const urls = audioAddresses(data, quality);
+        return urls.length ? urls : null;
+      });
+    } catch (error) {
+      // Only after revalidating this exact recording. Some videos have a
+      // progressive stream with audio but no independent DASH audio track.
+      if (!refreshed || (!error.emptyMedia && Number(error.code) !== -404)) throw error;
+      const data = await jget('https://api.bilibili.com/x/player/playurl?' + identity
+        + '&type=mp4&platform=html5&qn=16&fnval=1', { timeout: 5000 });
+      const urls = data?.durl?.length === 1 ? streamUrls(data.durl[0]) : [];
+      if (!urls.length) throw Object.assign(error, { unavailable: true });
+      return urls;
+    }
   },
 
   // 播放地址：优先 dash 音频，退化 durl

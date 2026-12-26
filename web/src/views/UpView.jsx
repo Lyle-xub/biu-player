@@ -1,15 +1,13 @@
 import React from 'react';
-import { useSlice } from '../store.js';
+import { useViewSlice } from '../store.js';
 import { VCard } from './VCard.jsx';
 
 /* UP 主主页：DOM 与卡片/动态事件由组件拥有，controller 只 publish('up', ...)。
  * upFol / upTabs / upMore 的点击绑定仍在 controller initUpPage（id 不变），
  * tab 的 on class 与 upVideos/upDyns/upMoreWrap 的 hidden 由组件按 slice.tab 渲染。 */
 export default function UpView() {
-  const view = useSlice('view');
-  const active = !view || view === 'up';
-  const up = useSlice('up', active);
-  const follows = useSlice('follows', active) || {};
+  const up = useViewSlice('up', 'up');
+  const follows = useViewSlice('up', 'follows') || {};
   const A = window.biuActions;
   const mid = up ? up.mid : 0;
   const followed = !!follows[mid];

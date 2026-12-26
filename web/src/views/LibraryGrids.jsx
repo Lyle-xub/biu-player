@@ -1,5 +1,5 @@
 import React, { memo, useCallback, useMemo, useRef, useState } from 'react';
-import { peek, useSlice } from '../store.js';
+import { peek, useViewSlice } from '../store.js';
 
 const coverSrcOf = (src, w = 480, h = w) => (
   src && typeof window !== 'undefined' && typeof window.optimizedCoverUrl === 'function'
@@ -67,11 +67,38 @@ const likesCover = (
   </svg>
 );
 
-export function GridMy() {
-  const view = useSlice('view');
-  const active = !view || view === 'library';
-  const data = useSlice('lib.my', active);
+const PlaylistCard = memo(function PlaylistCard({ playlist, index }) {
+  const { id, title, count, pic, seed } = playlist;
+  const cover = useMemo(() => pic
+    ? { type: 'img', src: pic, lazy: true }
+    : { type: 'svg', html: window.coverSVG(seed, 400) }, [pic, seed]);
+  return (
+    <GCard title={title} meta={`${count} 首歌曲`}
+      extraAttrs={{ 'data-cpi': index }}
+      cover={cover}
+      badge={(
+        <span className="pl-del" role="button" aria-label="删除歌单" title="删除歌单"
+          onClick={(event) => { event.stopPropagation(); window.biuActions.activateCustomPlaylist(id, 'delete'); }}>
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.4" strokeLinecap="round"><path d="M6 6l12 12M18 6L6 18"/></svg>
+        </span>
+      )}
+      onClick={() => window.biuActions.activateCustomPlaylist(id)} />
+  );
+});
+
+const RankingCard = memo(function RankingCard() {
   const A = window.biuActions;
+  return <GCard title="音乐区热榜" meta="B 站音乐区" id="gcardRank"
+    cover={{ type: 'svg', html: window.coverSVG(5) }}
+    onClick={() => A.openPlaylist(A.rankingPlaylist())} />;
+});
+
+export function GridMy() {
+  const data = useViewSlice('library', 'lib.my');
+  const A = window.biuActions;
+  const cards = useMemo(() => data?.playlists.map((playlist, index) => (
+    <PlaylistCard key={playlist.id} playlist={playlist} index={index} />
+  )), [data?.playlists]);
   return (
     <div className="grid" id="grid-my">
       {data && (
@@ -79,27 +106,8 @@ export function GridMy() {
           <GCard title="我喜欢" meta={`${data.likesCount} 首歌曲`} id="gcardLike"
             cover={likesCover}
             onClick={() => A.openPlaylist(A.likesPlaylist())} />
-          <GCard title="音乐区热榜" meta="B 站音乐区" id="gcardRank"
-            cover={{ type: 'svg', html: window.coverSVG(5) }}
-            onClick={() => A.openPlaylist(A.rankingPlaylist())} />
-          {data.playlists.map((p) => (
-            <GCard key={`pl-${p.id}`} title={p.title} meta={`${p.count} 首歌曲`}
-              extraAttrs={{ 'data-cpi': p.i }}
-              cover={p.cover
-                ? { type: 'img', src: p.cover }
-                : (p.first
-                  ? (p.first.pic
-                    ? { type: 'img', src: p.first.pic, lazy: true }
-                    : { type: 'svg', html: window.coverSVG(p.first.seed || 1, 400) })
-                  : { type: 'svg', html: window.coverSVG(20 + (Number(p.id) % 12)) })}
-              badge={(
-                <span className="pl-del" role="button" aria-label="删除歌单" title="删除歌单"
-                  onClick={(e) => { e.stopPropagation(); A.openPlDialog('delete', p.i); }}>
-                  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.4" strokeLinecap="round"><path d="M6 6l12 12M18 6L6 18"/></svg>
-                </span>
-              )}
-              onClick={() => A.openPlaylist(A.customPlaylistDetail(p.raw))} />
-          ))}
+          <RankingCard />
+          {cards}
           <div className="gcard gcard-new" id="gcardNewPl" onClick={() => A.openPlDialog('create')}>
             <div className="cover"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round"><path d="M12 5v14M5 12h14"/></svg></div>
             <h4>新建歌单</h4><p>创建本地歌单</p>
@@ -129,17 +137,19 @@ const RecommendationCard = memo(function RecommendationCard({ track: t, index })
   );
 });
 
+const RecommendationBatch = memo(function RecommendationBatch({ batch }) {
+  return batch.items.map((track, i) => (
+    <RecommendationCard key={track.bvid || track.title} track={track} index={batch.start + i} />
+  ));
+});
+
 export function GridRec() {
-  const view = useSlice('view');
-  const active = !view || view === 'library';
-  const data = useSlice('lib.rec', active);
+  const data = useViewSlice('library', 'lib.rec');
   return (
     <div className="grid" id="grid-rec">
       {data && (data.hint
         ? <div className="list-hint">{data.hint}</div>
-        : data.tracks.map((t, i) => (
-          <RecommendationCard key={`rec-${t.bvid || t.title}`} track={t} index={i} />
-        )))}
+        : data.batches.map((batch) => <RecommendationBatch key={batch.start} batch={batch} />))}
     </div>
   );
 }

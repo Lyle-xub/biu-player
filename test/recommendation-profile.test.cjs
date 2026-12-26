@@ -453,3 +453,79 @@ test('learning records persist immediately but weights update only on the timer 
     assert.equal(manager.getSnapshot().auto.tags[0].name,'爵士');
   } finally {manager.dispose();}
 });
+
+function desktopProfileStore() {
+  const fs = require('node:fs'), vm = require('node:vm');
+  const data = new Map(), writes = [], callbacks = [], events = {};
+  let scope = 'first';
+  const window = {
+    BiuRecommendation: R, BiuDaily: require('../renderer/daily-recommendation'),
+    BiuPlayerSheetMotion: { afterMotion(callback) { callbacks.push(callback); } },
+    addEventListener(name, callback) { events[name] = callback; },
+    bili: {
+      storeGet: key => data.get(key),
+      storeSet(key, snapshot) { data.set(key, structuredClone(snapshot)); writes.push(key); },
+      onLanSyncLibrary(callback) { events.sync = callback; },
+    },
+  };
+  vm.runInNewContext(fs.readFileSync(require.resolve('../renderer/recommendation-desktop'), 'utf8'), {
+    window, localStorage: { getItem: () => null }, console,
+  });
+  const desktop = window.BiuRecommendationDesktop({ getScope: () => scope, getLikes: () => [], onRefresh() {} });
+  const event = (id, seconds) => ({ id, seconds, at: 1, track: { bvid: 'BV' + id, title: id, duration: 180 } });
+  return { desktop, event, writes, callbacks, events, window, change: next => { scope = next; return desktop.manager(); },
+    saved: account => data.get('biu-recommendation-profiles@' + account) };
+}
+
+test('desktop motion combines listening and feed snapshots without delaying explicit settings or losing events', async t => {
+  const h = desktopProfileStore(), manager = h.desktop.manager();
+  t.after(() => manager.dispose());
+  await manager.recordListening(h.event('a', 31));
+  await manager.recordListening(h.event('a', 61));
+  await manager.recordListening(h.event('b', 14));
+  h.desktop.observeFeed([h.event('feed', 0).track]);
+  await new Promise(setImmediate);
+  assert.equal(h.callbacks.length, 1);
+  assert.equal(h.writes.length, 0);
+  assert.equal(manager.getSnapshot().daily.events.length, 2, 'memory stays current during motion');
+  h.callbacks.shift()();
+  const saved = h.saved('first');
+  assert.deepEqual(saved.daily.events.map(v => v.seconds), [61, 14]);
+  assert.ok(saved.daily.candidates.some(t => t.bvid === 'BVfeed'));
+  await manager.recordListening(h.event('b', 44));
+  await manager.edit({ type: 'enable', enabled: false });
+  assert.equal(h.saved('first').enabled, false);
+  assert.equal(h.saved('first').daily.events[1].seconds, 44);
+  h.callbacks.shift()();
+  assert.equal(h.writes.length, 2, 'a stale scheduled snapshot cannot overwrite the explicit save');
+});
+
+test('desktop motion flushes the old account on switch and the latest pending snapshot on exit', async t => {
+  const h = desktopProfileStore();
+  await h.desktop.manager().recordListening(h.event('a', 40));
+  const next = h.change('second');
+  t.after(() => next.dispose());
+  assert.equal(h.saved('first').daily.events[0].id, 'a');
+  await next.recordListening(h.event('b', 50));
+  assert.equal(h.writes.length, 1);
+  h.events.beforeunload();
+  assert.deepEqual(h.saved('second').daily.events.map(v => v.id), ['b']);
+  h.callbacks.forEach(callback => callback());
+  assert.deepEqual(h.writes, ['biu-recommendation-profiles@first', 'biu-recommendation-profiles@second']);
+});
+
+test('a sync during motion preserves queued listening, skips identical snapshots and honors a new selection', async t => {
+  const h = desktopProfileStore(), manager = h.desktop.manager();
+  t.after(() => manager.dispose());
+  const base = await manager.exportSync();
+  await manager.recordListening(h.event('a', 50));
+  const incoming = R.normalize({ profiles: [{ id: 'p', name: '钢琴', tags: ['钢琴'] }], activeId: 'p' });
+  await h.events.sync({ scope: 'first', library: { recommendation: incoming }, base: { recommendation: base } });
+  h.callbacks.shift()();
+  const persisted = h.saved('first');
+  assert.equal(persisted.activeId, 'p');
+  assert.deepEqual(persisted.daily.events.map(e => e.id), ['a']);
+  await h.events.sync({ scope: 'first', library: { recommendation: structuredClone(persisted) },
+    base: { recommendation: incoming } });
+  assert.equal(h.writes.length, 1);
+});

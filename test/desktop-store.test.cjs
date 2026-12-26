@@ -67,3 +67,28 @@ test('in-flight background writes cannot overwrite an acknowledged flush', async
     assert.equal(JSON.parse(fs.readFileSync(file + '.bak')).position, 42);
   } finally { clearInterval(hold); }
 });
+
+test('off-thread library encoding preserves UTF-8 data and a newer flush wins even during encoding', async t => {
+  const compute = require('../renderer/desktop-sync-worker').createDesktopSyncCompute();
+  const file = path.join(directory(t), 'library.json');
+  let value = { tracks: [{ title: '今日推荐 🎵' }], cover: 'x'.repeat(100000) };
+  const bytes = await compute('encodeStore', value);
+  assert.deepEqual(Buffer.from(bytes), Buffer.from(JSON.stringify(value)));
+  let begin, release;
+  const started = new Promise(resolve => { begin = resolve; });
+  const gate = new Promise(resolve => { release = resolve; });
+  const writer = createStoreWriter(file, () => value, {
+    delay: 0, encodeAsync: () => { begin(); return gate; },
+  });
+  const hold = setInterval(() => {}, 1000);
+  try {
+    writer.changed();
+    await started;
+    value = { tracks: [{ title: '新歌单' }] };
+    assert.equal(writer.flush(), true);
+    release(bytes);
+    await new Promise(resolve => setImmediate(resolve));
+    for (const suffix of ['', '.bak']) assert.deepEqual(readJsonStore(file + suffix), value);
+    assert.equal(fs.existsSync(file + '.background.tmp'), false);
+  } finally { clearInterval(hold); }
+});

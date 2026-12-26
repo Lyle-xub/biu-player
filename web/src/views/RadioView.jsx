@@ -1,5 +1,5 @@
 import React, { memo, useCallback, useMemo } from 'react';
-import { peek, useSlice } from '../store.js';
+import { peek, useViewSlice } from '../store.js';
 import { fmtNum } from '../legacy/html.js';
 import { GCard } from './LibraryGrids.jsx';
 
@@ -30,9 +30,7 @@ const RadioCard = memo(function RadioCard({ room, index }) {
 
 /* 电台网格：DOM 与事件由组件拥有，controller 只 publish('radio', ...) 数据。 */
 export function GridRadio() {
-  const view = useSlice('view');
-  const active = !view || view === 'radio';
-  const data = useSlice('radio', active);
+  const data = useViewSlice('radio', 'radio');
   return (
     <div className="grid" id="grid-radio">
       {data && (data.hint
@@ -46,9 +44,7 @@ export function GridRadio() {
 
 /* 关注的主播 · 正在直播：整个 section（含 hidden 开关）由组件管理。 */
 export function LiveFollows() {
-  const view = useSlice('view');
-  const active = !view || view === 'radio';
-  const data = useSlice('radio.follows', active);
+  const data = useViewSlice('radio', 'radio.follows');
   const hidden = data ? data.hidden : true;
   return (
     <section className="sec" style={{ marginTop: 0 }} id="liveFollowsSec" hidden={hidden}>

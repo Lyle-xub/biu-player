@@ -6,6 +6,7 @@ function compute(operation, args) {
   switch (operation) {
     case 'parse': return JSON.parse(args[0]);
     case 'stringify': return JSON.stringify(args[0]);
+    case 'encodeStore': return new TextEncoder().encode(JSON.stringify(args[0]));
     case 'libraryNormalize': return normalize(...args);
     case 'libraryReconcile': return reconcile(...args);
     case 'libraryFingerprint': return createHash('sha256').update(JSON.stringify(normalize(...args))).digest('hex');
@@ -31,7 +32,10 @@ function compute(operation, args) {
 
 if (!isMainThread) {
   parentPort.on('message', ({ id, operation, args }) => {
-    try { parentPort.postMessage({ id, value: compute(operation, args) }); }
+    try {
+      const value = compute(operation, args);
+      parentPort.postMessage({ id, value }, operation === 'encodeStore' ? [value.buffer] : []);
+    }
     catch (error) { parentPort.postMessage({ id, error: { name: error?.name || 'Error', message: error?.message || String(error) } }); }
   });
 }

@@ -43,31 +43,23 @@ const settings = {
 };
 let deskLyricOn = !!store.get('biu-desklyric', 0) && (typeof window.bili !== 'undefined');
 
-/* ---------- 启动遮罩：待内联图标完全解码后再走最短节奏淡出，避免半截或一闪而过 ---------- */
-(() => {
+/* ---------- 启动遮罩：本地界面完成初始化即可交互，不等图片和网络 ---------- */
+const dismissBootMask = (() => {
   const mask = $('bootMask');
-  if (!mask) return;
-  const startedAt = Date.now();
-  const MIN_SHOW = 1200; // 最短停留时长，让入场动画完整呈现
+  if (!mask) return () => {};
   let done = false;
   const hide = () => {
     if (done) return;
     done = true;
+    clearTimeout(watchdog);
     mask.classList.add('done');
-    mask.addEventListener('transitionend', () => mask.remove(), { once: true });
-    setTimeout(() => mask.remove(), 2200); // transitionend 不触发时兜底移除
-  };
-  const scheduleHide = () => {
-    const logo = mask.querySelector('.boot-logo');
-    const ready = logo?.decode ? logo.decode().catch(() => {}) : Promise.resolve();
-    ready.then(() => {
-      const wait = Math.max(0, MIN_SHOW - (Date.now() - startedAt));
-      setTimeout(hide, wait);
+    mask.addEventListener('transitionend', (event) => {
+      if (event.target === mask) mask.remove();
     });
+    setTimeout(() => mask.remove(), 400); // 动画关闭或未触发 transitionend
   };
-  if (document.readyState === 'complete') scheduleHide();
-  else window.addEventListener('load', scheduleHide, { once: true });
-  setTimeout(hide, 3600); // load 被异常阻塞时也不挡界面
+  const watchdog = setTimeout(hide, 2500);
+  return hide;
 })();
 
 /* ---------- toast ---------- */
@@ -135,8 +127,6 @@ function updateView(v, { preservePlayingMode = false, deferInert = false } = {})
     url.searchParams.delete('mode');
     history.replaceState(null, '', url);
   } catch (e) { /* file:// 下某些环境不允许，忽略 */ }
-  // display:none 时 scrollTop 不可靠，离开前记录，重新显示后恢复。
-  if (v === 'library' && libraryScrollTop && libraryView) libraryView.scrollTop = libraryScrollTop;
   if (scrolledPages.delete(v)) document.querySelector('.view-' + v).scrollTop = 0;
 }
 
@@ -149,6 +139,12 @@ function go(v, { back = false } = {}) {
   if (from !== v) {
     if (from === 'library') libraryScrollTop = document.querySelector('.view-library').scrollTop;
     else if (from !== 'playing' && document.querySelector('.view-' + from)?.scrollTop) scrolledPages.add(from);
+    // The library stays laid out while hidden. Restore a lost offset before
+    // changing route classes so switching back never flushes the new layout.
+    if (v === 'library' && libraryScrollTop) {
+      const library = document.querySelector('.view-library');
+      if (library && library.scrollTop !== libraryScrollTop) library.scrollTop = libraryScrollTop;
+    }
   }
   const navigationToken = ++viewNavigationToken;
 
@@ -234,160 +230,208 @@ function initShelfCarousel() {
   const cards = [...shelf.querySelectorAll('.card')];
   if (!cards.length) return;
   shelf.dataset.carouselReady = 'true';
-  let active = 0;
-  let pointerId = null;
-  let startX = 0;
-  let startTime = 0;
-  let dragX = 0;
-  let didDrag = false;
-  let suppressClick = false;
-  let pressedCard = null;
-  let wheelLocked = false;
+  let active = 0, spacing = 0, dpr = 1;
+  let pointerId = null, pressedCard = null, startX = 0, startTime = 0;
+  let dragX = 0, dragOrigin = 0, dragging = false, dragFrame = 0;
+  let suppressClickUntil = 0, settleTimer = 0, dragHoldAt = -Infinity;
+  const eventTime = (event) => Number.isFinite(event.timeStamp) ? event.timeStamp : performance.now();
+  const holdDrag = () => {
+    const now = performance.now();
+    if (now - dragHoldAt < 50) return;
+    dragHoldAt = now;
+    window.BiuPlayerSheetMotion?.hold?.(150);
+  };
+
+  // These counts are maintained when a collection or daily mix changes. Do
+  // not initialize a profile or walk the music library in a gesture handler.
   const info = [
     ['我喜欢', () => `${likes.length} 首歌曲<i>·</i>本地收藏`],
-    ['每日推荐', () => `${window.BiuDaily.current(recommendationProfiles.manager().getSnapshot().daily)?.tracks.length || 0} 首歌曲<i>·</i>为今天挑选`],
-    ['我的音乐库', () => `${musicLibraryTracks().length} 首歌曲<i>·</i>喜欢与主动收藏`],
+    ['每日推荐', () => `${cards[1].querySelector('.count-label')?.textContent || '0 首歌曲'}<i>·</i>为今天挑选`],
+    ['我的音乐库', () => `${$('shelfLibraryCount')?.textContent || '0 首歌曲'}<i>·</i>喜欢与主动收藏`],
     ['音乐区热榜', () => `${state.ranking.length || 20} 首歌曲<i>·</i>B 站音乐区`],
     ['我的历史', () => `${playHistory.length} 首<i>·</i>最近播放`],
   ];
-  let cachedShelfWidth = shelf.clientWidth;
-  let dragRaf = 0;
-  let pendingDragX = 0;
-  const readShelfWidth = () => {
-    const w = shelf.clientWidth;
-    cachedShelfWidth = w;
-    return w;
-  };
-  const step = () => Math.min(450, Math.max(300, (cachedShelfWidth || shelf.clientWidth) * .37));
-  const render = (offset = 0, animate = true, refreshWidth = false) => {
-    const w = refreshWidth ? readShelfWidth() : (cachedShelfWidth || readShelfWidth());
-    if (!w) return;
-    const spacing = Math.min(450, Math.max(300, w * .37));
-    // 位移对齐到物理像素，避免半像素抗锯齿导致的整体发虚
-    const dpr = window.devicePixelRatio || 1;
-    const snap = (v) => Math.round(v * dpr) / dpr;
-    shelf.classList.toggle('positioning', !animate);
+  const clamp = (index) => Math.max(0, Math.min(cards.length - 1, index));
+  // The static percentage centering lives in CSS. Drag frames only update
+  // compositor properties, never layout, stacking order or accessible state.
+  function paint(offset) {
+    if (!spacing) return;
     cards.forEach((card, index) => {
-      const x = snap((index - active) * spacing + offset);
+      const x = Math.round(((index - active) * spacing + offset) * dpr) / dpr;
       const distance = Math.min(2, Math.abs(x) / spacing);
-      // 居中卡必须锐利：缩放恒为 1、不套 filter（filter 会强制离屏渲染，和 scale 叠加后文字/边框被重采样发虚）
-      const isCenter = distance < .02;
-      const scale = isCenter ? 1 : Math.max(.68, 1.03 - distance * .19);
-      const opacity = Math.max(.18, 1 - distance * .42);
-      card.style.transform = `translate3d(calc(-50% + ${x}px), -50%, 0) scale(${scale})`;
-      card.style.opacity = opacity.toFixed(3);
-      card.style.filter = isCenter ? '' : `saturate(${Math.max(.55, 1 - distance * .2)}) brightness(${Math.max(.58, 1 - distance * .19)}) blur(${Math.max(0, distance - .7) * .8}px)`;
-      card.style.zIndex = String(20 - Math.round(distance * 5));
-      card.classList.toggle('is-active', index === active && Math.abs(offset) < spacing / 2);
-      card.setAttribute('aria-current', index === active ? 'true' : 'false');
+      card.style.transform = `translate3d(${x}px, 0, 0) scale(${1 - distance * .16})`;
+      card.style.opacity = Math.max(.18, 1 - distance * .5).toFixed(3);
     });
-    shelf.dataset.activeCard = cards[active]?.id || '';
-  };
-  const select = (next, updateMeta = true) => {
-    active = Math.max(0, Math.min(cards.length - 1, next));
-    dragX = 0;
-    render(0, true);
-    if (updateMeta && info[active]) {
+  }
+  function markSelection() {
+    cards.forEach((card, i) => {
+      card.tabIndex = i === active ? 0 : -1;
+      card.classList.toggle('is-active', i === active);
+      card.setAttribute('aria-current', i === active ? 'true' : 'false');
+    });
+    shelf.dataset.activeCard = cards[active].id;
+  }
+  function select(index, snapBack = false) {
+    const next = clamp(index);
+    const changed = active !== next;
+    if (!changed && !snapBack) return;
+    active = next;
+    window.BiuPlayerSheetMotion?.hold?.(340);
+    shelf.classList.remove('positioning');
+    shelf.classList.add('moving');
+    if (settleTimer) clearTimeout(settleTimer);
+    settleTimer = setTimeout(() => {
+      settleTimer = 0;
+      shelf.classList.remove('moving');
+    }, 340);
+    paint(0);
+    if (!changed) return;
+    markSelection();
+    if (info[active]) {
       $('shelfTitle').textContent = info[active][0];
       $('shelfMeta').innerHTML = info[active][1]();
     }
-  };
+    if (cards.includes(document.activeElement)) cards[active].focus({ preventScroll: true });
+  }
+  function layout() {
+    const width = shelf.clientWidth;
+    if (!width) return;
+    spacing = Math.min(450, Math.max(300, width * .37));
+    dpr = window.devicePixelRatio || 1;
+    shelf.classList.add('positioning');
+    paint(dragging ? dragOrigin + dragX : 0);
+  }
 
+  shelf.addEventListener('dragstart', (event) => event.preventDefault());
   shelf.addEventListener('pointerdown', (event) => {
-    if (event.button !== 0) return;
-    readShelfWidth();
+    if (event.button !== 0 || pointerId !== null || !spacing) return;
+    // A native image drag or a lost capture must never lock out future input.
+    try { shelf.setPointerCapture(event.pointerId); } catch { return; }
+    holdDrag();
     pointerId = event.pointerId;
     startX = event.clientX;
-    startTime = performance.now();
-    dragX = 0;
-    didDrag = false;
+    startTime = eventTime(event);
     pressedCard = event.target.closest('.card');
-    shelf.classList.add('dragging');
-    shelf.setPointerCapture(pointerId);
+    dragOrigin = dragX = 0;
+    suppressClickUntil = 0;
   });
+  const dragDistance = (x) => Math.max(-spacing * 1.05, Math.min(spacing * 1.05, x - startX));
   shelf.addEventListener('pointermove', (event) => {
     if (event.pointerId !== pointerId) return;
-    dragX = Math.max(-step() * 1.05, Math.min(step() * 1.05, event.clientX - startX));
-    if (Math.abs(dragX) > 5) didDrag = true;
-    pendingDragX = dragX;
-    if (typeof requestAnimationFrame === 'function') {
-      if (!dragRaf) {
-        dragRaf = requestAnimationFrame(() => {
-          dragRaf = 0;
-          if (pointerId !== null) render(pendingDragX, false);
-        });
+    dragX = dragDistance(event.clientX);
+    if (!dragging) {
+      if (Math.abs(dragX) <= 5) return;
+      // Take over a running transition at its displayed position, not its
+      // destination. Sample once, before disabling CSS transitions.
+      if (shelf.classList.contains('moving') && window.DOMMatrixReadOnly) {
+        const transform = window.getComputedStyle(cards[active]).transform;
+        if (transform && transform !== 'none') dragOrigin = new window.DOMMatrixReadOnly(transform).m41;
       }
-    } else {
-      render(dragX, false);
+      dragging = true;
+      shelf.classList.add('dragging');
     }
+    holdDrag();
+    if (!dragFrame) dragFrame = requestAnimationFrame(() => {
+      dragFrame = 0;
+      if (dragging) paint(dragOrigin + dragX);
+    });
   });
-  const finishDrag = (event) => {
-    if (event.pointerId !== pointerId) return;
-    if (dragRaf && typeof cancelAnimationFrame === 'function') { cancelAnimationFrame(dragRaf); dragRaf = 0; }
-    if (shelf.hasPointerCapture(pointerId)) shelf.releasePointerCapture(pointerId);
+  function finishDrag(event) {
+    if (event.type === 'lostpointercapture' && event.target !== shelf) return;
+    if (pointerId === null || (event.type !== 'blur' && event.pointerId !== pointerId)) return;
+    const captured = pointerId;
     pointerId = null;
-    shelf.classList.remove('dragging');
-    const cancelled = event.type === 'pointercancel';
-    const velocity = dragX / Math.max(80, performance.now() - startTime);
-    const threshold = Math.min(84, step() * .22);
-    if (!cancelled && didDrag) {
-      suppressClick = true;
-      if (dragX < -threshold || velocity < -.55) active += 1;
-      else if (dragX > threshold || velocity > .55) active -= 1;
-      setTimeout(() => { suppressClick = false; }, 90);
-    } else if (!cancelled && pressedCard) {
-      const tappedIndex = cards.indexOf(pressedCard);
-      suppressClick = true;
-      if (tappedIndex !== active) select(tappedIndex);
-      else activateShelfCard(pressedCard);
-      setTimeout(() => { suppressClick = false; }, 90);
-    }
+    if (dragFrame) { cancelAnimationFrame(dragFrame); dragFrame = 0; }
+    if (shelf.hasPointerCapture(captured)) shelf.releasePointerCapture(captured);
+    const wasDragging = dragging, card = pressedCard;
+    dragging = false;
     pressedCard = null;
-    select(active, !cancelled);
-  };
+    shelf.classList.remove('dragging');
+    suppressClickUntil = performance.now() + 90;
+    if (event.type !== 'pointerup') {
+      if (wasDragging) select(active, true);
+      return;
+    }
+    // A short flick can end before the first move is painted or dispatched.
+    dragX = dragDistance(event.clientX);
+    const velocity = dragX / Math.max(80, eventTime(event) - startTime);
+    const threshold = Math.min(84, spacing * .22);
+    if (wasDragging || Math.abs(dragX) > 5) {
+      const turn = Math.abs(dragX) > threshold || Math.abs(velocity) > .55;
+      select(active - (turn ? Math.sign(dragX) : 0), wasDragging);
+    } else if (card) {
+      if (card === cards[active]) activateShelfCard(card);
+      else select(cards.indexOf(card));
+    }
+  }
   shelf.addEventListener('pointerup', finishDrag);
   shelf.addEventListener('pointercancel', finishDrag);
+  shelf.addEventListener('lostpointercapture', finishDrag);
+  window.addEventListener('blur', finishDrag);
   shelf.addEventListener('click', (event) => {
     const card = event.target.closest('.card');
     if (!card) return;
-    const index = cards.indexOf(card);
-    if (suppressClick || index !== active) {
-      event.preventDefault();
-      event.stopImmediatePropagation();
-      if (!suppressClick) select(index);
-    } else {
-      event.preventDefault();
-      event.stopImmediatePropagation();
-      activateShelfCard(card);
-    }
+    event.preventDefault();
+    event.stopImmediatePropagation();
+    if (performance.now() < suppressClickUntil) return;
+    if (card === cards[active]) activateShelfCard(card);
+    else select(cards.indexOf(card));
   }, true);
+
+  let lastWheelAt = -Infinity, wheelDirection = 0, wheelTurnAt = null;
+  let wheelTravel = 0, previousDelta = 0, peakDelta = 0;
   shelf.addEventListener('wheel', (event) => {
-    // 触控板纵向手势通常带少量 deltaX，只有横向占主导才接管滚动。
-    if (event.ctrlKey) return;
+    if (event.ctrlKey || pointerId !== null) return;
     const horizontal = Math.abs(event.deltaX) > Math.abs(event.deltaY);
-    const delta = horizontal && Math.abs(event.deltaX) > 3
-      ? event.deltaX : (event.shiftKey ? event.deltaY : 0);
+    const delta = horizontal ? event.deltaX : (event.shiftKey ? event.deltaY : 0);
     if (!delta) return;
     event.preventDefault();
-    if (wheelLocked) return;
-    wheelLocked = true;
-    select(active + (delta > 0 ? 1 : -1));
-    setTimeout(() => { wheelLocked = false; }, 360);
+    event.stopPropagation?.(); // 横滑不触发外层推荐流的分页测量。
+    const now = eventTime(event), direction = Math.sign(delta);
+    const magnitude = Math.abs(delta) * (event.deltaMode ? 16 : 1);
+    // A second swipe can accelerate before the previous inertial tail ends.
+    // Use input timestamps so delayed dispatch cannot merge distinct gestures.
+    const renewed = wheelTurnAt !== null && now - wheelTurnAt >= 120
+      && previousDelta < peakDelta * .5 && magnitude >= Math.max(18, previousDelta * 2.5);
+    if (now - lastWheelAt >= 120 || direction !== wheelDirection || renewed) {
+      wheelTravel = peakDelta = 0;
+      wheelTurnAt = null;
+    }
+    lastWheelAt = now;
+    wheelDirection = direction;
+    previousDelta = magnitude;
+    peakDelta = Math.max(peakDelta, magnitude);
+    wheelTravel += magnitude;
+    if (wheelTurnAt !== null || wheelTravel <= 3) return;
+    wheelTurnAt = now;
+    select(active + direction);
   }, { passive: false });
-  window.addEventListener('resize', () => render(0, false, true));
-  cards.forEach((card) => {
-    card.tabIndex = 0;
+
+  let resizeFrame = 0;
+  window.addEventListener('resize', () => {
+    if (resizeFrame) return;
+    if (typeof requestAnimationFrame === 'function') {
+      resizeFrame = requestAnimationFrame(() => { resizeFrame = 0; layout(); });
+    } else layout();
+  });
+  cards.forEach((card, index) => {
     card.setAttribute('role', 'button');
     card.addEventListener('keydown', (event) => {
-      if (event.key !== 'Enter' && event.key !== ' ') return;
+      if (event.ctrlKey || event.metaKey || event.altKey) return;
+      const direction = event.key === 'ArrowLeft' ? -1 : event.key === 'ArrowRight' ? 1 : 0;
+      if (!direction && event.key !== 'Enter' && event.key !== ' ') return;
       event.preventDefault();
-      const index = cards.indexOf(card);
-      if (index !== active) select(index); else activateShelfCard(card);
+      event.stopPropagation?.(); // 避免同时触发播放器快进、快退或播放快捷键。
+      if (pointerId !== null) return;
+      if (direction) select(active + direction);
+      else if (!event.repeat) {
+        if (index !== active) select(index);
+        else activateShelfCard(card);
+      }
     });
   });
-  // 初始定位不做动画：否则卡片会从「无 transform 的中心堆叠态」带过渡飞出，启动时卡一下
-  active = 0;
-  render(0, false);
+  layout();
+  markSelection();
 }
 
 // 封面 URL 不变时复用原节点；更换封面先解码，完成前保留旧图与右下角胶囊。
@@ -418,9 +462,16 @@ function setShelfCover(cardId, pic) {
     else cover.prepend(img);
     shelfCoverRequests.delete(cover);
   };
-  img.onload = () => {
-    if (img.decode) img.decode().then(reveal, fail);
+  const decoded = () => {
+    if (shelfCoverRequests.get(cover) !== request) return;
+    // Keep an already decoded cover in place until the slide has finished.
+    // reveal() checks the token again in case a more recent song took over.
+    if (window.BiuPlayerSheetMotion?.afterMotion) window.BiuPlayerSheetMotion.afterMotion(reveal);
     else reveal();
+  };
+  img.onload = () => {
+    if (img.decode) img.decode().then(decoded, fail);
+    else decoded();
   };
   img.onerror = fail;
   img.src = resolvedPic;
@@ -480,7 +531,12 @@ const playbackRecovery = window.BiuPlaybackRecovery.create({
     sound: activeMedia() === video && videoUsesSeparateAudio() ? audio : activeMedia(), videoMode: videoModeOn() }),
   refresh: (snapshot, valid) => playTrack(snapshot.track, { recover: true, forceAudioRefresh: true,
     keepView: true, startTime: snapshot.position, videoMode: snapshot.videoMode, cancelled: () => !valid() }),
-  report: error => toast('恢复播放失败：' + (error.message || error)),
+  report: (error, interrupted) => {
+    if (interrupted && BiuPlaybackRecovery.unavailable(error) && state.queue.length > 1) {
+      toast('当前曲目暂不可播放，已自动切到下一首');
+      next(true, 1);
+    } else toast('恢复播放失败：' + BiuPlaybackRecovery.message(error));
+  },
   cancelled: () => {
     ++audioLoadToken; ++videoLoadToken; ++modeRequestToken;
     audio.pause(); video.pause();
@@ -531,7 +587,9 @@ function savePlaybackSession(flush = false) {
   if (playbackSaveTimer) clearTimeout(playbackSaveTimer);
   playbackSaveTimer = setTimeout(() => {
     playbackSaveTimer = 0;
-    writePlaybackSession(false);
+    window.BiuPlayerSheetMotion.afterMotion(() => {
+      if (!playbackSaveTimer) writePlaybackSession(false);
+    });
   }, 350);
 }
 
@@ -567,16 +625,38 @@ async function restorePlaybackSession(value) {
   playbackSessionReady = true;
   if (saved.current) {
     const track = saved.qi >= 0 ? state.queue[saved.qi] : saved.current;
-    // 启动只恢复曲目、队列和时间位置，保持暂停并停在主页；
-    // 避免应用打开时跳进播放页或突然出声。
-    await playTrack(track, { autoplay: false, startTime: saved.position, videoMode: saved.videoMode, keepView: true });
-    if (state.current !== track) return; // 用户已选了另一首，不覆盖新的状态。
+    if (document.body.dataset.view === 'playing') {
+      await playTrack(track, { autoplay: false, startTime: saved.position, videoMode: saved.videoMode, keepView: true });
+      if (state.current !== track) return;
+    } else {
+      // 首页只恢复本地快照。用户点播放或打开播放页后才请求地址、歌词和热评。
+      state.current = track;
+      pendingPlaybackStart = { track, position: saved.position, playing: false, videoMode: saved.videoMode, deferred: true };
+      fillPlayingBase(track);
+      const range = segmentRange(track);
+      const length = range ? range.to - range.from : Number(track.duration);
+      const elapsed = Math.max(0, saved.position - (range?.from || 0));
+      const fraction = length > 0 ? Math.min(1, elapsed / length) : 0;
+      $('ppCur').textContent = fmt(elapsed);
+      $('ppDur').textContent = track.isLive ? 'LIVE' : fmt(length || 0);
+      $('ppFill').style.width = (fraction * 100).toFixed(2) + '%';
+      const ring = $('ringPg');
+      if (ring) ring.style.strokeDasharray = (fraction * 132).toFixed(1) + ' 132';
+    }
   }
   renderQueue();
   syncToggleIcon();
 }
 
-function waitForPlaybackMetadata(media) {
+function loadSavedTrack(autoplay) {
+  const saved = pendingPlaybackStart;
+  if (!saved || saved.track !== state.current || saved.playing || (!autoplay && !saved.deferred)) return false;
+  // A click during the paused preparation supersedes it and retains the seek.
+  void playTrack(saved.track, { autoplay, startTime: saved.position, videoMode: saved.videoMode, keepView: true });
+  return true;
+}
+
+function waitForPlaybackMetadata(media, timeout = 12000) {
   if (media.readyState >= 1) return Promise.resolve();
   return new Promise((resolve, reject) => {
     const finish = (error) => {
@@ -587,18 +667,22 @@ function waitForPlaybackMetadata(media) {
     };
     const loaded = () => finish();
     const failed = () => finish(new Error('无法载入上次播放的媒体'));
-    const timer = setTimeout(() => finish(new Error('恢复播放进度超时，请点击播放重试')), 12000);
+    const timer = setTimeout(() => finish(new Error('恢复播放进度超时，请点击播放重试')), timeout);
     media.addEventListener('loadedmetadata', loaded, { once: true });
     media.addEventListener('error', failed, { once: true });
   });
 }
 
 /* ---------- B 站登录：扫码 + 官方验证码页 ---------- */
-let authState = { isLogin: false };
+let authState = { isLogin: false, unverified: true };
 let authRequest = null;
 let authWatchTimer = null;
-function refreshVisibleAuth() {
-  if (document.visibilityState !== 'hidden') ensureAuth(false).catch(() => {});
+function refreshVisibleAuth(event) {
+  if (document.visibilityState === 'hidden') return;
+  const revision = dataNsRevision;
+  return ensureAuth(false).then(() => {
+    if (event?.type === 'online' && revision === dataNsRevision) return recommendationFeed.reconnect();
+  }).catch(() => {});
 }
 let qrKey = '';
 let qrPollTimer = null;
@@ -626,7 +710,7 @@ const recommendationProfiles = window.BiuRecommendationDesktop({
 });
 window.biuProfiles = recommendationProfiles;
 
-async function loadBuckets() {
+async function loadBuckets({ adoptGuest = false } = {}) {
   const scope = dataNs, revision = dataNsRevision;
   const adopt = {
     'biu-likes': (v) => { likes = v; },
@@ -634,58 +718,60 @@ async function loadBuckets() {
     'biu-playlists': (v) => { customPlaylists = v; },
     'biu-history': (v) => { playHistory = v; },
   };
-  for (const base of Object.keys(adopt)) {
-    const k = scope ? `${base}@${scope}` : base;
+  const current = () => scope === dataNs && revision === dataNsRevision;
+  const legacy = (key) => JSON.parse(localStorage.getItem(key) || 'null');
+  const read = async (key) => {
+    const saved = api.hasBridge && window.bili.storeGet
+      ? await withTimeout(window.bili.storeGet(key), 5000, '读取本地歌单超时') : null;
+    if (saved != null || !current()) return saved;
+    const value = legacy(key);
+    if (Array.isArray(value) && api.hasBridge) window.bili.storeSet?.(key, value);
+    return value;
+  };
+  // Each account bucket crosses IPC once. Commit one consistent snapshot even
+  // if the previous account's requests finish after the next login.
+  const entries = await Promise.all(Object.keys(adopt).map(async (base) => {
+    const key = scope ? `${base}@${scope}` : base;
+    let value;
     try {
-      let v = api.hasBridge && window.bili.storeGet ? await window.bili.storeGet(k) : null;
-      if (scope !== dataNs || revision !== dataNsRevision) return;
-      if (v == null) {
-        const legacy = localStorage.getItem(k);
-        if (legacy != null) {
-          v = JSON.parse(legacy);
-          if (api.hasBridge && window.bili.storeSet) window.bili.storeSet(k, v);
+      value = await read(key);
+      if (value == null && current() && adoptGuest) {
+        const guest = await read(base);
+        if (current() && Array.isArray(guest)) {
+          value = guest;
+          try { localStorage.setItem(key, JSON.stringify(value)); } catch {}
+          if (api.hasBridge) window.bili.storeSet?.(key, value);
         }
       }
-      adopt[base](Array.isArray(v) ? v : []);
-    } catch (e) {}
-  }
+    } catch {
+      // A bridge failure can use the mirror, but must never trigger migration.
+      try { value = legacy(key); } catch {}
+    }
+    return [base, Array.isArray(value) ? value : []];
+  }));
+  if (!current()) return;
+  for (const [base, value] of entries) adopt[base](value);
 }
 
+let pendingBucketRevision = null;
 async function switchDataNs(ns) {
   if (ns === dataNs) return;
   const prev = dataNs;
   dataNs = ns;
   const revision = ++dataNsRevision;
   const current = () => revision === dataNsRevision;
-  await window.bili?.lanSyncStop?.();
+  pendingBucketRevision = revision;
+  try {
+    try { await withTimeout(window.bili?.lanSyncStop?.(), 3000, '暂停同步超时'); }
+    catch { /* 同步服务不可用时仍需完成本地账号切换。 */ }
+    if (!current()) return;
+    // 首次登录在读取账号桶时直接补齐缺失的游客数据，保留已有的空数组。
+    await loadBuckets({ adoptGuest: !!ns && !prev });
+  } finally {
+    if (current()) pendingBucketRevision = null;
+  }
   if (!current()) return;
   recommendationProfiles.manager();
-  if (ns && !prev) {
-    // 游客 → 登录：账号桶为空时把游客数据拷过去（不搬动，游客数据保留）
-    for (const base of ['biu-likes', 'biu-library', 'biu-playlists', 'biu-history']) {
-      try {
-        const to = `${base}@${ns}`;
-        let existing = api.hasBridge && window.bili.storeGet ? await window.bili.storeGet(to) : null;
-        if (!current()) return;
-        if (existing == null) {
-          const raw = localStorage.getItem(to);
-          existing = raw != null ? JSON.parse(raw) : null;
-        }
-        if (existing != null) continue;
-        let val = api.hasBridge && window.bili.storeGet ? await window.bili.storeGet(base) : null;
-        if (!current()) return;
-        if (val == null) {
-          const raw = localStorage.getItem(base);
-          val = raw != null ? JSON.parse(raw) : null;
-        }
-        if (val == null) continue;
-        try { localStorage.setItem(to, JSON.stringify(val)); } catch (e) {}
-        if (api.hasBridge && window.bili.storeSet) window.bili.storeSet(to, val);
-      } catch (e) {}
-    }
-  }
-  await loadBuckets();
-  if (!current()) return;
   loadLibrary({ force: true }).catch(() => {});
   refreshMusicLibraryUI();
   renderFavButtons();
@@ -705,7 +791,11 @@ function renderAuth(auth = authState) {
   }
   // 喜欢 / 自建歌单 / 历史随账号切换（游客 ↔ mid 命名空间）
   const ns = authState.isLogin && authState.mid ? String(authState.mid) : '';
-  if (ns !== dataNs) switchDataNs(ns).catch(() => {});
+  if (ns !== dataNs) {
+    // 换账号时立即清空旧内容并取消请求，不等本地歌单读取结束。
+    recommendationFeed.reset();
+    switchDataNs(ns).catch(() => {});
+  }
 }
 
 let authRequestForced = false;
@@ -974,7 +1064,8 @@ function initAuth() {
       renderAuth(auth);
       if (auth.status === 'expired' && !wasExpired) toast('登录已失效，请重新登录');
       else if (auth.isLogin && !wasLogin) toast(`欢迎回来，${auth.uname || 'B 站用户'}`);
-      if (changed) loadFav();
+      if (changed && (document.body.dataset.view === 'fav' || favCache.mid || favLoadPromise)) loadFav();
+      if (changed && document.body.dataset.view === 'radio') loadFollowedLives();
     });
     ensureAuth(true).catch(() => {});
     clearInterval(authWatchTimer);
@@ -993,16 +1084,14 @@ function withTimeout(promise, ms, message) {
   ]).finally(() => clearTimeout(timer));
 }
 
-async function ensureVideoIdentity(t, force = false) {
-  if (t.cid && !force) return;
-  const detail = await api.view(t.bvid, { force });
-  const resolvedCid = detail && (Number(t.page) > 1
-    ? detail.pages?.find((p) => Number(p.page) === Number(t.page))?.cid || detail.cid
-    : detail.cid);
-  if (!detail || !resolvedCid) throw new Error('无法获取原视频分 P 信息');
-  t.cid = resolvedCid;
-  t.aid = t.aid || detail.aid;
-  if (state.current === t) fillPlayingDetail(detail);
+async function ensureVideoIdentity(t) {
+  // A working audio CID also identifies the video, even on a URL refresh.
+  if (t.cid) return;
+  const result = await BiuPlaybackRecovery.identity(api, t, false, () => state.current !== t);
+  if (!result || state.current !== t) throw new Error('视频加载已取消');
+  t.cid = result.cid;
+  t.aid ||= result.detail.aid;
+  fillPlayingDetail(result.detail);
 }
 
 // 清晰度标签拆成「分辨率 + 描述」两行，如「1080P 高清」→ 1080P / 高清
@@ -1030,7 +1119,7 @@ function syncVideoQualityUI(activeQuality = Number(video.dataset.actualQuality) 
 
 async function getVideoQualityOptions(t, force = false) {
   if (!t || !t.bvid || t.isLive || !api.hasBridge) return [];
-  await ensureVideoIdentity(t, force);
+  await ensureVideoIdentity(t);
   const key = `${t.bvid}:${t.cid}`;
   if (!force && videoQualityOptionsKey === key && videoQualityOptions.length) return videoQualityOptions;
   const options = await api.videoQualities(t.bvid, t.cid, force);
@@ -1045,7 +1134,7 @@ async function getVideoQualityOptions(t, force = false) {
 
 async function getVideoStream(t, quality = settings.vq, force = false) {
   if (!t || !t.bvid || t.isLive || !api.hasBridge) return null;
-  await ensureVideoIdentity(t, force);
+  await ensureVideoIdentity(t);
   const key = `${t.bvid}:${t.cid || 0}:${quality}`;
   const now = Date.now();
   // force：B 站签名流地址会过期，长播/重试时必须重新拉取，不能复用缓存
@@ -1058,7 +1147,8 @@ async function getVideoStream(t, quality = settings.vq, force = false) {
   while (videoStreamCache.size >= 32) {
     videoStreamCache.delete(videoStreamCache.keys().next().value);
   }
-  const promise = api.videoUrl(t.bvid, t.cid, quality, force);
+  // getVideoQualityOptions already refreshed the manifest for this attempt.
+  const promise = api.videoUrl(t.bvid, t.cid, quality);
   videoStreamCache.set(key, { time: now, promise });
   promise.catch(() => {
     if (videoStreamCache.get(key)?.promise === promise) videoStreamCache.delete(key);
@@ -1414,8 +1504,8 @@ async function setVideoMode(on, force = false, immediate = false, silent = false
     video.dataset.ready = 'false';
     video.muted = desiredMuted;
     syncVideoOptionButtons();
-    const errMsg = Number(e?.code) === -404 || String(e?.message || '').includes('啥都木有')
-      ? '该视频已失效或不可播放（啥都木有）' : (e.message || '原视频加载失败');
+    const errMsg = BiuPlaybackRecovery.missing(e)
+      ? '暂时无法获取原视频，请稍后重试' : (e.message || '原视频加载失败');
     $('videoStatus').className = 'video-status error';
     $('videoStatus').querySelector('b').textContent = errMsg;
     document.body.classList.remove('video-pending');
@@ -2181,7 +2271,7 @@ function splitCreatePlaylist() {
   const tracks = splitSegments
     .filter((s) => s.name.trim() && s.to > s.from)
     .map((s) => ({
-      bvid: t.bvid, cid: t.cid, aid: t.aid,
+      bvid: t.bvid, cid: t.cid, aid: t.aid, page: t.page,
       parentBvid: t.parentBvid || t.bvid,
       parentTitle: t.parentTitle || t.title,
       parentUp: t.parentUp || t.up,
@@ -2220,12 +2310,9 @@ function destroyHls() {
 }
 
 /* ---------- 「我喜欢」本地收藏 ---------- */
+// loadBuckets 在启动时统一读取主存储或旧版镜像，避免提前同步解析大数组。
 let likes = [];
-try { likes = JSON.parse(localStorage.getItem('biu-likes') || '[]'); } catch (e) { likes = []; }
 let musicLibrary = [];
-try { musicLibrary = JSON.parse(localStorage.getItem('biu-library') || '[]'); } catch (e) { musicLibrary = []; }
-if (!Array.isArray(likes)) likes = [];
-if (!Array.isArray(musicLibrary)) musicLibrary = [];
 const collectionIndexes = new WeakMap();
 function collectionKeys(tracks) {
   let keys = collectionIndexes.get(tracks);
@@ -2550,31 +2637,19 @@ function renderQueue() {
 async function playIndex(i, automatic = false, skipCount = 0) {
   if (i < 0 || i >= state.queue.length) return;
   state.qi = i;
+  // Playback may fill missing IDs on a record from a read-only snapshot.
+  if (Object.isFrozen(state.queue[i])) state.queue[i] = { ...state.queue[i] };
   renderQueue();
   await playTrack(state.queue[i], { automatic, skipCount });
   renderQueue();
 }
 
 async function playTrack(t, options = {}) {
-  const isUnavailableErr = (err) => {
-    const code = Number(err?.code);
-    if (err?.unavailable || [-404, -403, -400, -10403, 62002, 62004, 62012, 19002003].includes(code)) return true;
-    return /啥都木有|稿件不可见|已删除|已失效|不存在|无法获取该视频的播放信息/.test(String(err?.message || err || ''));
-  };
-  const formatPlayErr = (err) => {
-    const code = Number(err?.code);
-    if (code === -404 || String(err?.message || '').includes('啥都木有')) {
-      return '该视频已失效或不可播放（啥都木有）';
-    }
-    if (code === -400) return '该视频编号无效或已下架';
-    if (code === -10403) return '该视频受版权或地区限制无法播放';
-    return err?.message || String(err || '未知错误');
-  };
   if (!options.recover) {
     playbackRecovery.reset();
     recommendationProfiles.startListening(t, { manual: options.autoplay !== false && !options.automatic,
       search: state.queueName?.startsWith('搜索') });
-    recordHistory(t);
+    if (t.isLive && options.autoplay !== false) recordHistory(t);
   }
   const request = ++audioLoadToken;
   const setAudioLoading = (val) => { if (typeof audioLoadingRequest !== 'undefined') audioLoadingRequest = val; };
@@ -2626,13 +2701,12 @@ async function playTrack(t, options = {}) {
   if (typeof setLyricHint === 'function') setLyricHint(t.isLive ? '电台直播' : '歌词加载中…');
   destroyHls();
   fillPlayingBase(t);
-  if (t.pic) applyArtColors(t.pic);
   if (t.isSegment) resolveSourceTrack(t).then(source => {
     if (obsolete()) return;
     fillPlayingAttribution(source);
     if (source.parentTitle) $('vTitle').textContent = source.parentTitle;
     if (source.parentUp) $('vUpName').textContent = source.parentUp;
-    requestAnimationFrame(syncPlayingHeaderLayout);
+    scheduleHeaderLayout();
   });
   // 立即用曲目自带时长刷新进度显示，避免新音频元数据就绪前残留上一首的时长
   const initRange = segmentRange(t);
@@ -2642,6 +2716,7 @@ async function playTrack(t, options = {}) {
   $('ppFill').style.width = '0%';
   pushDeskLyric(null); // 清空桌面歌词，等待新曲歌词就绪
   if (!options.keepView) go('playing');
+  applyArtColors(t.pic);
   resetFavState();
 
   savePlaybackSession();
@@ -2659,53 +2734,33 @@ async function playTrack(t, options = {}) {
     return;
   }
   try {
-    // 1. 拿详情（cid / aid / stat / 封面）；瞬时 412 限流时自动退避重试一次
-    if (!t.cid || !t.aid) {
-      let d;
-      try {
-        d = await api.view(t.bvid);
-      } catch (viewErr) {
-        if (obsolete()) return;
-        if (viewErr && (viewErr.status === 412 || viewErr.status === 429)) {
-          await new Promise((resolve) => setTimeout(resolve, 650));
-          if (obsolete()) return;
-          d = await api.view(t.bvid, { force: true });
-        } else {
-          throw viewErr;
-        }
-      }
-      if (obsolete()) return; // 已切歌，丢弃过期结果
-      if (d) {
-        const partCid = Number(t.page) > 1
-          ? d.pages?.find((p) => Number(p.page) === Number(t.page))?.cid
-          : d.cid;
-        t.cid ||= partCid || d.cid;
-        t.aid ||= d.aid;
-        fillPlayingDetail(d);
-      }
-    } else {
-      api.view(t.bvid).then((d) => { if (state.current === t && d) fillPlayingDetail(d); }).catch(() => {});
-    }
-    if (!t.cid) throw Object.assign(new Error('无法获取该视频的播放信息'), { unavailable: true });
-    syncFavState(t);
+    // CID 足以取流。封面、收藏状态和热评即使晚到也不能阻塞播放。
+    let commentsStarted = false, favAid;
+    const updateExtras = () => {
+      if (!t.aid) return;
+      if (favAid !== t.aid) { favAid = t.aid; syncFavState(t); }
+      if (!pendingPlaybackStart && !commentsStarted) { commentsStarted = true; loadComments(t); }
+    };
+    const source = BiuPlaybackRecovery.source(api, t, obsolete, detail => {
+      fillPlayingDetail(detail);
+      updateExtras();
+    });
+    await source.prepare();
+    if (obsolete()) return;
+    updateExtras();
     // 2. 拿音频地址并播放（音质跟随设置）；支持多 CDN 镜像顺次自动回退（规避 Akamai 403）
     const reuseAudio = !!(canReuseAudio && audio.src && !audio.error
       && audio.dataset.bvid === `${t.bvid}:${t.cid}`
       && audio.dataset.quality === String(settings.quality));
-    const fetchAudioCandidates = async () => {
-      if (typeof api.playUrls === 'function') {
-        const list = await api.playUrls(t.bvid, t.cid, settings.quality);
-        return Array.isArray(list) ? list.filter(Boolean) : [];
-      }
-      const single = await api.playUrl(t.bvid, t.cid, settings.quality);
-      return single ? [single] : [];
-    };
+    const fetchAudioCandidates = () => source.addresses(settings.quality);
+    let mediaDeadline;
+    const remaining = () => mediaDeadline - Date.now();
     const buildMediaCandidates = (urls) => {
       const out = [];
       const push = (u) => { if (u && !out.includes(u)) out.push(u); };
-      urls.slice(0, 3).forEach((u) => push(api.media(u)));
+      urls.slice(0, 6).forEach((u) => push(api.media(u)));
       if (urls[0]) push(urls[0]);
-      return out.slice(0, 4);
+      return out;
     };
     const tryPlayCandidates = async (urls) => {
       const candidates = buildMediaCandidates(urls);
@@ -2713,6 +2768,7 @@ async function playTrack(t, options = {}) {
       let lastErr = new Error('无法获取播放地址');
       for (let idx = 0; idx < candidates.length; idx++) {
         if (obsolete()) return;
+        if (remaining() <= 0) break;
         const srcUrl = candidates[idx];
         try {
           if (idx > 0) {
@@ -2725,14 +2781,14 @@ async function playTrack(t, options = {}) {
           audio.dataset.quality = String(settings.quality);
           if (idx > 0) audio.load();
           if (startTime !== null) {
-            await waitForPlaybackMetadata(audio);
+            await waitForPlaybackMetadata(audio, Math.min(6000, remaining()));
             if (obsolete()) return;
             audio.currentTime = BiuPlaybackSession.resumePosition(t, startTime, audio.duration);
           } else if (t.isSegment && isFinite(t.from)) {
             try { audio.currentTime = Math.max(0, t.from); } catch (e) {}
           }
           if (obsolete()) return;
-          if (autoplay) await withTimeout(audio.play(), 12000, '播放启动超时，请检查网络');
+          if (autoplay) await withTimeout(audio.play(), Math.min(6500, remaining()), '播放启动超时，请检查网络');
           else audio.pause();
           return;
         } catch (attemptErr) {
@@ -2744,30 +2800,17 @@ async function playTrack(t, options = {}) {
     };
     if (!reuseAudio) {
       audio.pause();
-      let urls;
-      try {
-        urls = await fetchAudioCandidates();
-      } catch (playErr) {
-        if (obsolete()) return;
-        const fresh = await api.view(t.bvid, { force: true }).catch(() => null);
-        if (obsolete()) return;
-        const freshCid = fresh && (Number(t.page) > 1
-          ? fresh.pages?.find((p) => Number(p.page) === Number(t.page))?.cid || fresh.cid
-          : fresh.cid);
-        if (!freshCid || freshCid === t.cid) throw playErr;
-        t.cid = freshCid;
-        t.aid = fresh.aid || t.aid;
-        fillPlayingDetail(fresh);
-        urls = await fetchAudioCandidates();
-      }
+      const urls = await fetchAudioCandidates();
       if (obsolete()) return;
+      // All CDN attempts share one budget, including the final URL refresh.
+      mediaDeadline = Date.now() + 20000;
       setAudioLoading(request);
       try {
         try {
           await tryPlayCandidates(urls);
         } catch (mediaErr) {
-          if (obsolete() || options.recover || isUnavailableErr(mediaErr)) throw mediaErr;
-          const freshUrls = await fetchAudioCandidates().catch(() => []);
+          if (obsolete() || options.recover || remaining() <= 0 || BiuPlaybackRecovery.unavailable(mediaErr)) throw mediaErr;
+          const freshUrls = await withTimeout(fetchAudioCandidates(), remaining(), '播放地址刷新超时').catch(() => []);
           if (obsolete()) return;
           if (!freshUrls.length) throw mediaErr;
           await tryPlayCandidates(freshUrls);
@@ -2791,9 +2834,11 @@ async function playTrack(t, options = {}) {
     pendingPlaybackStart = null;
     syncToggleIcon();
     syncProgress();
-    // 3. 封面取色 + 热评 + 歌词（不阻塞播放）
-    applyArtColors(t.pic);
-    loadComments(t);
+    // Only successfully started items belong in listening history. Preserve
+    // resolved IDs so replaying the same daily or playlist entry needs less I/O.
+    if (autoplay && !options.recover) recordHistory(t);
+    // 热评和歌词随播放加载，封面取色已在切歌时启动。
+    updateExtras();
     loadLyrics(t);
     if (keepVideoMode) await setVideoMode(true, true, false, silentRestore);
     else scheduleVideoWarmup(t);
@@ -2809,7 +2854,7 @@ async function playTrack(t, options = {}) {
     }
     pendingPlaybackStart = null;
     syncToggleIcon();
-    const unavailable = isUnavailableErr(e);
+    const unavailable = BiuPlaybackRecovery.unavailable(e);
     if (typeof setLyricHint === 'function') {
       setLyricHint(unavailable ? '该视频已失效或暂不可播放' : '播放加载失败，请点击播放重试');
     }
@@ -2862,12 +2907,12 @@ async function playTrack(t, options = {}) {
       const skipCount = (options.skipCount || 0) + 1;
       const maxSkips = Math.min(state.queue.length - 1, 5);
       if (skipCount <= maxSkips) {
-        toast(`《${t.title || t.bvid}》已失效，已自动切到下一首`);
+        toast(`《${t.title || t.bvid}》暂不可播放，已自动切到下一首`);
         next(true, skipCount);
         return;
       }
     }
-    toast('播放失败：' + formatPlayErr(e));
+    toast('播放失败：' + BiuPlaybackRecovery.message(e));
   }
 }
 
@@ -2928,7 +2973,6 @@ async function playLive(t, { autoplay = true } = {}) {
     } else {
       throw new Error('当前环境不支持 HLS 直播');
     }
-    applyArtColors(t.pic);
     setLyricHint('电台直播进行中 · ' + (t.area || '音乐电台'));
     setHotCommentText(`${fmtNum(t.online || 0)} 人在听`);
     if (liveDmOn) startLiveDanmaku(t.roomid);
@@ -3020,13 +3064,14 @@ function randIdx() {
 }
 function next(automatic = false, skipCount = 0) {
   if (!state.queue.length) return;
-  playIndex(playMode === 'shuffle' ? randIdx() : (state.qi + 1) % state.queue.length, automatic === true, skipCount);
+  playIndex(playMode === 'shuffle' && !skipCount ? randIdx() : (state.qi + 1) % state.queue.length, automatic === true, skipCount);
 }
 function prev() {
   if (!state.queue.length) return;
   playIndex(playMode === 'shuffle' ? randIdx() : (state.qi - 1 + state.queue.length) % state.queue.length);
 }
 function togglePlay() {
+  if (loadSavedTrack(true)) return;
   const media = activeMedia();
   if (playbackRecovery.pending) {
     playbackRecovery.cancel();
@@ -3052,7 +3097,7 @@ function togglePlay() {
 function syncToggleIcon() {
   const media = activeMedia();
   const playing = !media.paused && !media.ended && (!!media.src || !!hls);
-  const loading = !!(pendingPlaybackStart?.track === state.current)
+  const loading = !!(pendingPlaybackStart?.track === state.current && !pendingPlaybackStart.deferred)
     || (playing && media.readyState < 3);
   document.body.classList.toggle('is-playing', playing);
   document.body.classList.toggle('is-media-loading', loading);
@@ -3101,12 +3146,23 @@ function syncPlayingHeaderLayout() {
   if (lyrics.style.getPropertyValue('--lyrics-top') !== value) lyrics.style.setProperty('--lyrics-top', value);
 }
 
+// All resize and metadata notifications share one measurement. Mutating
+// --lyrics-top directly inside ResizeObserver otherwise starts another pass.
+let headerFrame = 0;
+function scheduleHeaderLayout() {
+  if (headerFrame || document.hidden || document.body.dataset.view !== 'playing') return;
+  headerFrame = requestAnimationFrame(() => {
+    headerFrame = 0;
+    syncPlayingHeaderLayout();
+  });
+}
+
 const playingHeaderObserver = typeof ResizeObserver === 'function'
-  ? new ResizeObserver(syncPlayingHeaderLayout)
+  ? new ResizeObserver(scheduleHeaderLayout)
   : null;
 playingHeaderObserver?.observe($('npHeading'));
-window.addEventListener('resize', syncPlayingHeaderLayout, { passive: true });
-document.fonts?.ready.then(syncPlayingHeaderLayout).catch(() => {});
+window.addEventListener('resize', scheduleHeaderLayout, { passive: true });
+document.fonts?.ready.then(scheduleHeaderLayout).catch(() => {});
 
 function fillPlayingAttribution(t) {
   const sourceTitle = t.isSegment && t.parentTitle && t.parentTitle !== t.title ? t.parentTitle : '';
@@ -3151,8 +3207,8 @@ function fillPlayingBase(track) {
     : '来源 · ' + (t.bvid || '本地预览');
   $('npSrc').title = $('npSrc').textContent;
   if (t.pic) {
-    $('npCover').innerHTML = `<img src="${esc(t.pic)}" alt="">`;
-    $('mcArtHolder').innerHTML = `<img class="art" src="${esc(t.pic)}" alt="">
+    $('npCover').innerHTML = `<img decoding="async" src="${esc(t.pic)}" alt="">`;
+    $('mcArtHolder').innerHTML = `<img class="art" decoding="async" src="${esc(t.pic)}" alt="">
       <svg class="ring" viewBox="0 0 48 48"><circle class="tr" cx="24" cy="24" r="21"/><circle class="pg" id="ringPg" cx="24" cy="24" r="21"/></svg>`;
   } else {
     $('npCover').innerHTML = DEFAULT_NP_COVER;
@@ -3160,7 +3216,7 @@ function fillPlayingBase(track) {
   }
   window.BiuPlayerSheetMotion.setArtwork(t.pic);
   $('npAlbum').textContent = t.isLive ? 'LIVE' : (t.up || 'Bilibili 音乐');
-  requestAnimationFrame(syncPlayingHeaderLayout);
+  scheduleHeaderLayout();
   $('ppTitle').textContent = t.title || '未在播放';
   // 移动端迷你播放条封面（桌面端隐藏）
   const ppCover = $('ppCover');
@@ -3193,8 +3249,8 @@ function fillPlayingDetail(d) {
   $('npSrc').title = $('npSrc').textContent;
   if (d.pic && state.current && !state.current.pic) {
     state.current.pic = d.pic.replace(/^http:/, 'https:');
-    $('npCover').innerHTML = `<img src="${esc(state.current.pic)}" alt="">`;
-    $('mcArtHolder').innerHTML = `<img class="art" src="${esc(state.current.pic)}" alt="">
+    $('npCover').innerHTML = `<img decoding="async" src="${esc(state.current.pic)}" alt="">`;
+    $('mcArtHolder').innerHTML = `<img class="art" decoding="async" src="${esc(state.current.pic)}" alt="">
       <svg class="ring" viewBox="0 0 48 48"><circle class="tr" cx="24" cy="24" r="21"/><circle class="pg" id="ringPg" cx="24" cy="24" r="21"/></svg>`;
     window.BiuPlayerSheetMotion.setArtwork(state.current.pic);
     const ppCover = $('ppCover');
@@ -3311,6 +3367,8 @@ async function loadComments(t, { schedule = true, silent = false } = {}) {
   try {
     const replies = await api.replies(t.aid);
     if (state.current !== t) return;
+    await new Promise(resolve => window.BiuPlayerSheetMotion.afterMotion(resolve));
+    if (state.current !== t) return;
     const sig = replies.map((r) => `${r.uname || ''}\0${r.message || ''}\0${r.like || 0}`).join('\n');
     if (silent && sig === lastCommentsSig && hotComments.length) return;
     lastCommentsSig = sig;
@@ -3339,9 +3397,10 @@ let lyricRailRendered = false;
 let lyricRailFirst = -1, lyricRailLast = -1;
 
 function lyricVisualsVisible() {
-  return !document.hidden
-    && (document.body.dataset.view === 'playing' || !!document.body.dataset.playerSheet)
-    && !videoModeOn() && !state.current?.isLive;
+  // Keep the audio and desktop lyric clocks live. The on-screen rail samples
+  // the latest time once the sheet settles, including after a reversed slide.
+  return !document.hidden && document.body.dataset.view === 'playing'
+    && !document.body.dataset.playerSheet && !videoModeOn() && !state.current?.isLive;
 }
 let lyricManualAnchor = null;
 let lyricWheelAccumulator = 0;
@@ -4003,35 +4062,14 @@ async function pickLyricCandidate(c) {
   if (state.current === t) loadLyrics(t);
 }
 
-/* 封面取色：dataURL → canvas 平均色，提亮/压暗生成三色驱动背景 */
-let artColorToken = 0;
-async function applyArtColors(pic) {
-  if (!pic) return;
-  const token = ++artColorToken;
-  try {
-    const dataURL = await api.image(pic);
-    if (!dataURL || token !== artColorToken) return;
-    const img = new Image();
-    img.onload = () => {
-      if (token !== artColorToken) return;
-      const c = document.createElement('canvas');
-      c.width = c.height = 24;
-      const ctx = c.getContext('2d');
-      ctx.drawImage(img, 0, 0, 24, 24);
-      const px = ctx.getImageData(0, 0, 24, 24).data;
-      let r = 0, g = 0, b = 0, n = 0;
-      for (let i = 0; i < px.length; i += 4) { r += px[i]; g += px[i + 1]; b += px[i + 2]; n++; }
-      r /= n; g /= n; b /= n;
-      const shade = (f) => `rgb(${Math.min(255, r * f) | 0},${Math.min(255, g * f) | 0},${Math.min(255, b * f) | 0})`;
-      const root = document.documentElement.style;
-      root.setProperty('--art-1', shade(1.35)); // 提亮
-      root.setProperty('--art-2', shade(0.7));
-      root.setProperty('--art-3', shade(0.18)); // 压暗作底色
-      cachedMonetAccentRgb = null;
-      window.BiuPlayerSheetMotion.setPalette(shade(1.35), shade(0.7));
-    };
-    img.src = dataURL;
-  } catch (e) { /* 取色失败保持默认配色 */ }
+function applyArtColors(pic) {
+  // The average color needs a thumbnail, not a second full-size image over IPC.
+  const thumb = api.coverUrl(pic, 96, 96);
+  window.BiuPlayerSheetMotion.colorize(thumb, api.image, () => {
+    cachedMonetAccentRgb = null;
+    lyricVisualsDirty = true;
+    schedulePlaybackFrame();
+  });
 }
 
 /* ---------- 音频 / 原视频共享进度、控件和歌词时钟 ---------- */
@@ -4446,15 +4484,11 @@ function bindPlaybackVisuals() {
       media.addEventListener(type, refresh);
     }
   }
-  let headerFrame = 0;
-  const scheduleHeaderLayout = () => {
-    if (headerFrame) return;
-    headerFrame = requestAnimationFrame(() => {
-      headerFrame = 0;
-      syncPlayingHeaderLayout();
-    });
+  const viewChanged = () => {
+    if (document.body.dataset.view === 'playing' && !document.body.dataset.playerSheet) loadSavedTrack(false);
+    scheduleHeaderLayout();
+    schedulePlaybackFrame();
   };
-  const viewChanged = () => { scheduleHeaderLayout(); schedulePlaybackFrame(); };
   document.addEventListener('visibilitychange', viewChanged);
   new MutationObserver(viewChanged).observe(document.body, {
     attributes: true, attributeFilter: ['data-view', 'data-player-sheet'],
@@ -4484,6 +4518,21 @@ function initSpectrum() {
   bindPlaybackVisuals();
 }
 
+// On macOS, constructing a cold AudioContext can block input for hundreds
+// of milliseconds. Let native playback open its device asynchronously first.
+// Already connected sources must resume immediately, even while the UI moves.
+function bindSpectrum(media) {
+  media.addEventListener('play', () => {
+    if (spectrumContext?.state === 'suspended') spectrumContext.resume().catch(() => {});
+  });
+  media.addEventListener('playing', () => {
+    if (spectrumContext) return;
+    window.BiuPlayerSheetMotion.afterMotion(() => {
+      if (!spectrumContext && !media.paused && !media.ended && media === activeMedia()) activateSpectrum();
+    });
+  });
+}
+
 function activateSpectrum() {
   try {
     if (!spectrumContext) {
@@ -4502,7 +4551,6 @@ function activateSpectrum() {
       spectrumAnalyser.connect(spectrumContext.destination);
       spectrumData = new Uint8Array(spectrumAnalyser.frequencyBinCount);
       spectrumReady = true;
-      document.removeEventListener('pointerdown', activateSpectrum, true);
     }
     if (spectrumContext.state === 'suspended') spectrumContext.resume().catch(() => {});
   } catch (error) {
@@ -4672,8 +4720,7 @@ function musicLibraryPlaylist() {
   };
 }
 /* ---------- 播放历史（本地，最多 60 条，新播放的排在最前） ---------- */
-let playHistory = store.get('biu-history', []);
-if (!Array.isArray(playHistory)) playHistory = [];
+let playHistory = [];
 const historyKey = (t) => trackKey(t) || null; // 分切段各自独立成一条历史
 
 function recordHistory(t) {
@@ -4936,8 +4983,7 @@ function bindPlTrackEdit(container, plEntry) {
 }
 
 /* ---------- 本地自定义歌单：新建 / 删除 / 详情页内联编辑 ---------- */
-let customPlaylists = store.get('biu-playlists', []);
-if (!Array.isArray(customPlaylists)) customPlaylists = [];
+let customPlaylists = [];
 const saveCustomPlaylists = () => {
   store.set(dataKey('biu-playlists'), customPlaylists);
   if (api.hasBridge && window.bili.storeSet) window.bili.storeSet(dataKey('biu-playlists'), customPlaylists);
@@ -5254,7 +5300,7 @@ function renderMyPlaylists() {
     gcardHTML('音乐区热榜', 'B 站音乐区', coverSVG(5), '', 'id="gcardRank"') +
     customPlaylists.map((p, i) => gcardHTML(
       p.title, `${p.tracks.length} 首歌曲`,
-      p.cover ? `<img src="${esc(p.cover)}" alt="">`
+      p.cover ? `<img src="${esc(p.cover)}" loading="lazy" decoding="async" alt="">`
         : (p.tracks[0] ? covHTML(p.tracks[0], 400) : coverSVG(20 + (Number(p.id) % 12))),
       `<span class="pl-del" data-cpd="${i}" role="button" aria-label="删除歌单" title="删除歌单"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"><path d="M6 6l12 12M18 6L6 18"/></svg></span>`,
       `data-cpi="${i}"`)).join('') +
@@ -5279,341 +5325,64 @@ function renderMyPlaylists() {
 }
 
 /* ---------- 歌单库 ---------- */
-let libraryLoadToken = 0;
-let libraryLoaded = false;
 let libraryLocalReady = false;
-let libraryLoadPromise = null;
-let recommendationLoading = false;
-let recommendationUsesFeed = false;
 
-const recommendationKey = (track) => track.bvid || `${track.title}:${track.up}`;
-const recommendationMeta = (track) => track.recommendationReason || track.up || track.tname || '音乐';
-
-function bindRecommendationCards() {
-  $('grid-rec').querySelectorAll('.gcard:not([data-bound])').forEach((el) => {
-    el.dataset.bound = 'true';
+function renderRecommendationCards(start) {
+  const grid = $('grid-rec');
+  const template = document.createElement('template');
+  template.innerHTML = state.recommendations.slice(start).map((track, offset) =>
+    gcardHTML(track.title, track.recommendationReason || track.up || track.tname || '音乐',
+      covHTML(track, 400), '', `data-ri="${start + offset}"`)).join('');
+  // 只绑定新批次，避免逐页重新扫描所有已挂载的卡片。
+  template.content.querySelectorAll('.gcard').forEach((el) =>
     el.addEventListener('click', () =>
-      setQueue(state.recommendations, '为你推荐 · Bilibili', +el.dataset.ri));
-  });
+      setQueue(state.recommendations, '为你推荐 · Bilibili', +el.dataset.ri)));
+  bindCoverLoading(template.content);
+  if (!start) grid.replaceChildren(template.content);
+  else grid.append(template.content);
 }
 
-function renderRecommendationCards(reset = false, startIndex = 0) {
-  const tracks = state.recommendations.slice(startIndex);
-  const html = tracks.map((track, offset) =>
-    gcardHTML(track.title, recommendationMeta(track), covHTML(track, 400), '',
-      `data-ri="${startIndex + offset}"`)).join('');
-  if (reset) $('grid-rec').innerHTML = html;
-  else $('grid-rec').insertAdjacentHTML('beforeend', html);
-  bindCoverLoading($('grid-rec'));
-  bindRecommendationCards();
-}
-
-// Append only: late search pages must not rebuild visible cards or reset scroll.
-let indexedRecommendations;
-let recommendationKeys;
-let libraryRequestController = null;
-let moreRequestController = null;
-
-const RECOMMEND_INITIAL_MIN = 15;
-const RECOMMEND_MORE_BATCH = 30;
-
-function createRequestController() {
-  if (typeof AbortController === 'function') return new AbortController();
-  const listeners = new Set();
-  const signal = {
-    aborted: false,
-    addEventListener(_type, fn) { listeners.add(fn); },
-    removeEventListener(_type, fn) { listeners.delete(fn); },
-  };
-  return {
-    signal,
-    abort() {
-      if (signal.aborted) return;
-      signal.aborted = true;
-      for (const fn of [...listeners]) fn();
-      listeners.clear();
-    },
-  };
-}
-
-function appendRecommendationBatch(batch, generation) {
-  if (generation !== libraryLoadToken) return;
-  if (state.recommendations !== indexedRecommendations) {
-    indexedRecommendations = state.recommendations;
-    recommendationKeys = new Set(indexedRecommendations.map(recommendationKey));
-  }
-  const additions = batch.filter((track) => {
-    const key = recommendationKey(track);
-    if (recommendationKeys.has(key)) return false;
-    recommendationKeys.add(key); return true;
-  });
-  if (!additions.length) return;
-  const startIndex = state.recommendations.length;
-  state.recommendations.push(...additions);
-  renderRecommendationCards(startIndex === 0, startIndex);
-}
-
-async function loadMoreRecommendations() {
-  if (recommendationLoading || !recommendationUsesFeed || !api.hasBridge) return;
-  const finishUpdatePause = window.BiuAppUpdates?.beginRecommendation?.();
-  const generation = libraryLoadToken;
-  recommendationLoading = true;
-  moreRequestController?.abort();
-  const controller = createRequestController();
-  moreRequestController = controller;
-  const loader = $('recLoader');
-  loader.classList.add('loading');
-  loader.textContent = '正在加载更多推荐…';
-  const freshIdx = state.recommendFreshIdx;
-  state.recommendFreshIdx = freshIdx + 3;
-  try {
-    const strict = await recommendationProfiles.isStrict();
-    if (generation !== libraryLoadToken) return;
-    if (strict) {
-      const suggested = await recommendationProfiles.recommend(
-        freshIdx,
-        state.recommendations.map((t) => t.bvid),
-        (batch) => appendRecommendationBatch(batch, generation),
-      );
-      if (generation !== libraryLoadToken) return;
-      appendRecommendationBatch(suggested, generation);
-      loader.textContent = '继续向下滚动加载更多';
-      return;
-    }
-    const exclude = state.recommendations.map((t) => t.bvid).filter(Boolean);
-    const knownLikes = typeof likes !== 'undefined' && Array.isArray(likes) ? likes : [];
-    const seedBvids = [...state.recommendations.slice(-6), ...state.ranking.slice(0, 4), ...knownLikes.slice(0, 4)]
-      .map((t) => t?.bvid).filter(Boolean);
-    const base = await api.recommendMusic(freshIdx, RECOMMEND_MORE_BATCH, settings.recommendMode, {
-      signal: controller.signal,
-      exclude,
-      seedBvids,
-      onPageAdvance: (next) => {
-        if (generation === libraryLoadToken && next > state.recommendFreshIdx) state.recommendFreshIdx = next;
-      },
-      onBatch: (batch) => appendRecommendationBatch(batch, generation),
-    }).catch(() => []);
-    if (generation !== libraryLoadToken) return;
-    if (base.length) {
-      appendRecommendationBatch(base, generation);
-      recommendationProfiles.observeFeed(base);
-    }
-    loader.textContent = '继续向下滚动加载更多';
-    recommendationProfiles.recommend(freshIdx, state.recommendations.map((t) => t.bvid))
-      .then((suggested) => {
-        if (generation !== libraryLoadToken || !suggested?.length) return;
-        const incoming = window.BiuRecommendation.blend(base, suggested);
-        appendRecommendationBatch(incoming, generation);
-      })
-      .catch(() => {});
-  } catch (error) {
-    if (generation !== libraryLoadToken) return;
-    console.error('追加音乐推荐失败', error);
-    loader.textContent = error.message || '加载失败，继续滚动重试';
-    toast(loader.textContent);
-  } finally {
-    finishUpdatePause?.();
-    if (moreRequestController === controller) moreRequestController = null;
-    if (generation === libraryLoadToken) {
-      recommendationLoading = false;
-      loader.classList.remove('loading');
-    }
-  }
-}
+const recommendationFeed = window.BiuRecommendationFeed.create({
+  $, api, state, profiles: recommendationProfiles,
+  getMode: () => settings.recommendMode,
+  getSeeds: () => [...likes.slice(0, 4), ...playHistory.slice(0, 4)],
+  async isGuest() {
+    if (authState.isLogin || dataNs) return false;
+    if (authRequest) await authRequest;
+    return authState.isLogin === false && !authState.unverified && !dataNs;
+  },
+  onRanking: (tracks) => setShelfCover('cardRank', tracks[0]?.pic),
+  renderCards: (start) => renderRecommendationCards(start),
+  renderHint: (hint) => { $('grid-rec').innerHTML = `<div class="list-hint">${esc(hint)}</div>`; },
+});
 
 function initRecommendationInfiniteScroll() {
-  const view = document.querySelector('.view-library');
-  let frame = 0, idleTimer = 0;
-  const finishScroll = () => {
-    clearTimeout(idleTimer);
-    view.classList.remove('is-scrolling');
-  };
-  const maybeLoad = () => {
-    frame = 0;
-    if (document.body.dataset.view !== 'library') return;
-    if (view.scrollHeight - view.scrollTop - view.clientHeight < 900) loadMoreRecommendations();
-  };
-  view.addEventListener('scroll', () => {
-    if (document.body.dataset.view !== 'library') return;
-    if (!view.classList.contains('is-scrolling')) view.classList.add('is-scrolling');
-    clearTimeout(idleTimer);
-    idleTimer = setTimeout(finishScroll, 160);
-    // 同一帧的多个滚动事件只读一次布局尺寸。
-    if (!frame) frame = requestAnimationFrame(maybeLoad);
-  }, { passive: true });
-  view.addEventListener('scrollend', finishScroll, { passive: true });
-  // Short/empty result pages may have no scroll range; wheel input still advances.
-  view.addEventListener('wheel', (event) => {
-    if (event.deltaY > 0 && !frame) frame = requestAnimationFrame(maybeLoad);
-  }, { passive: true });
+  recommendationFeed.bind(document.querySelector('.view-library'));
 }
 
 async function loadLibrary({ force = false } = {}) {
-  // 返回主页复用已有内容；首屏请求进行中时也不能清空卡片或重复请求。
-  if (!force) {
-    if (libraryLoadPromise) return libraryLoadPromise;
-    if (libraryLoaded) return;
-  }
-  const loadToken = ++libraryLoadToken;
-  libraryRequestController?.abort();
-  moreRequestController?.abort();
-  const finishUpdatePause = window.BiuAppUpdates?.beginRecommendation?.();
+  // 账号已切换而本地歌单尚未到达时，导航和设置刷新都不能拿旧账号的喜欢/历史作为新推荐种子。
+  if (pendingBucketRevision !== null) return;
   if (force) {
-    libraryLoaded = false;
     libraryLocalReady = false;
-    state.recommendations = [];
-    state.ranking = [];
-    state.recommendFreshIdx = 0;
     libraryScrollTop = 0;
     document.querySelector('.view-library').scrollTop = 0;
   }
-  // 本地歌单不依赖推荐请求成功；失败重试也不能重建这块区域。
-  // 后续收藏、新建、编辑与删除各自更新卡片，不在页面导航时重新发布数据。
+  // 本地歌单与网络分页独立，重试和导航都不重复渲染。
   if (!libraryLocalReady) {
     refreshLikeUI();
     refreshMusicLibraryUI();
     renderMyPlaylists();
+    setShelfCover('cardHistory', playHistory[0]?.pic);
     libraryLocalReady = true;
   }
-  const request = fetchLibrary(loadToken);
-  libraryLoadPromise = request;
-  try {
-    return await request;
-  } finally {
-    finishUpdatePause?.();
-    if (libraryLoadPromise === request) libraryLoadPromise = null;
+  // 启动时本地内容已显示，给正在进行的登录检查留一个短窗口，避免重复请求游客页和账号页。
+  if (!force && !dataNs && authState.unverified && authRequest) {
+    const revision = dataNsRevision;
+    await withTimeout(authRequest, 250, '登录状态待确认').catch(() => {});
+    if (revision !== dataNsRevision) return; // switchDataNs 负责新账号的加载。
   }
-}
-
-async function fetchLibrary(loadToken) {
-  recommendationLoading = false;
-  recommendationUsesFeed = false;
-  const controller = createRequestController();
-  libraryRequestController = controller;
-  $('recLoader').classList.remove('loading');
-
-  $('recSource').textContent = settings.recommendMode === 'all' ? 'B 站个性化推荐 · 全部分区' : 'B 站个性化推荐 · 音乐分区';
-  $('recLoader').textContent = '正在准备推荐流…';
-  $('grid-rec').innerHTML = '<div class="list-hint">正在获取你的推荐…</div>';
-  const freshIdx = state.recommendFreshIdx;
-  state.recommendFreshIdx = freshIdx + 3;
-  let strict;
-  try { strict = await recommendationProfiles.isStrict(); }
-  catch {
-    if (loadToken !== libraryLoadToken) return;
-    $('grid-rec').innerHTML = '<div class="list-hint">画像读取失败，请在设置中重试</div>';
-    $('recSource').textContent = '画像读取失败';
-    $('recLoader').textContent = '请在设置中重新读取画像';
-    return;
-  }
-  if (loadToken !== libraryLoadToken) return;
-  const ranking = strict ? Promise.resolve([]) : api.ranking().then((tracks) => {
-    if (loadToken === libraryLoadToken) {
-      state.ranking = tracks;
-      setShelfCover('cardRank', tracks[0]?.pic);
-    }
-    return tracks;
-  }).catch((error) => {
-    console.error('音乐区排行加载失败', error);
-    return [];
-  });
-  let streamed = false;
-  const initialSeeds = [
-    ...(typeof likes !== 'undefined' && Array.isArray(likes) ? likes.slice(0, 4) : []),
-    ...(typeof playHistory !== 'undefined' && Array.isArray(playHistory) ? playHistory.slice(0, 4) : []),
-  ].filter((t) => t && !t.isLive && t.bvid).map((t) => t.bvid);
-  const platformTracks = strict ? [] : await api.recommendMusic(
-    freshIdx, RECOMMEND_INITIAL_MIN, settings.recommendMode,
-    {
-      signal: controller.signal,
-      seedBvids: initialSeeds,
-      onPageAdvance: (next) => {
-        if (loadToken === libraryLoadToken && next > state.recommendFreshIdx) state.recommendFreshIdx = next;
-      },
-      onBatch: (batch) => {
-        if (loadToken !== libraryLoadToken) return;
-        streamed = true;
-        appendRecommendationBatch(batch, loadToken);
-        if (state.recommendations.length) {
-          recommendationUsesFeed = true;
-          libraryLoaded = true;
-          $('recLoader').textContent = '向下滚动加载更多';
-        }
-      },
-    },
-  ).catch((error) => {
-    console.error('个性化音乐推荐加载失败', error);
-    return [];
-  });
-  if (loadToken !== libraryLoadToken) return;
-
-  if (streamed) {
-    appendRecommendationBatch(platformTracks, loadToken);
-    if (state.recommendations.length) recommendationProfiles.observeFeed(state.recommendations);
-  } else if (!strict && platformTracks.length) {
-    state.recommendations = platformTracks;
-    renderRecommendationCards(true);
-    recommendationProfiles.observeFeed(platformTracks);
-  }
-  if (!strict && state.recommendations.length) {
-    recommendationUsesFeed = true;
-    libraryLoaded = true;
-    $('recLoader').textContent = '向下滚动加载更多';
-  }
-  if (strict) {
-    recommendationLoading = true;
-    $('recLoader').classList.add('loading');
-    $('recSource').textContent = '自定义画像 · 严格匹配';
-  }
-  let suggested;
-  try {
-    suggested = await recommendationProfiles.recommend(freshIdx, [],
-      strict ? (batch) => appendRecommendationBatch(batch, loadToken) : undefined);
-  } catch (error) {
-    if (loadToken !== libraryLoadToken) return;
-    recommendationLoading = false;
-    recommendationUsesFeed = strict || state.recommendations.length > 0;
-    $('recLoader').classList.remove('loading');
-    $('recLoader').textContent = error.message || '推荐加载失败，请稍后重试';
-    if (!state.recommendations.length) $('grid-rec').innerHTML = `<div class="list-hint">${esc($('recLoader').textContent)}</div>`;
-    $('recSource').textContent = '推荐暂不可用';
-    return;
-  }
-  if (loadToken !== libraryLoadToken) return;
-  const baseTracks = streamed ? state.recommendations : platformTracks;
-  const personalized = strict ? suggested : window.BiuRecommendation.blend(baseTracks, suggested);
-  if (strict) {
-    appendRecommendationBatch(suggested, loadToken);
-    recommendationLoading = false;
-    $('recLoader').classList.remove('loading');
-  } else if (streamed) {
-    const fromPlatform = new Set(state.recommendations.map(recommendationKey));
-    const matches = personalized.filter((track) => !fromPlatform.has(recommendationKey(track)));
-    appendRecommendationBatch(matches, loadToken);
-  } else {
-    state.recommendations = personalized.length ? personalized : await ranking;
-  }
-  if (loadToken !== libraryLoadToken) return;
-  recommendationUsesFeed = strict || personalized.length > 0;
-  const R = state.recommendations;
-  if (!R.length) {
-    const hint = strict ? '当前推荐范围暂无匹配此画像的视频，可继续加载或调整标签' : '推荐加载失败，请检查网络后重试';
-    $('grid-rec').innerHTML = `<div class="list-hint">${hint}</div>`;
-    $('recSource').textContent = strict ? '自定义画像 · 严格匹配' : '暂时无法连接 B 站';
-    $('recLoader').textContent = strict ? '继续查找匹配视频（向下滚动）' : '暂无更多内容';
-    libraryLoaded = strict;
-    return;
-  }
-
-  $('recSource').textContent = strict ? '自定义画像 · 严格匹配' : personalized.length
-    ? `个性化推荐 · ${settings.recommendMode === 'all' ? '全部分区' : '音乐分区'} · 兴趣画像` : '音乐区热榜兜底';
-  // Strict and streamed batches have already been appended without rebuilding visible cards.
-  if (!strict && !streamed) renderRecommendationCards(true);
-  libraryLoaded = true;
-  $('recLoader').textContent = recommendationUsesFeed ? '向下滚动加载更多' : '当前显示音乐区热榜';
-  // 卡带侧卡换上热榜真实封面；历史卡用最近播放封面（无记录时保留渐变占位）
-  setShelfCover('cardRank', state.ranking[0]?.pic);
-  setShelfCover('cardHistory', playHistory[0]?.pic);
+  return recommendationFeed.load(force);
 }
 
 /* ---------- 收藏夹 ---------- */
@@ -5650,6 +5419,8 @@ function renderFavFolders(grid, mid, folders) {
 
 async function loadFav() {
   const grid = $('grid-fav');
+  // 已有页面内容时保持原样后台加载，避免“加载中”替换造成第二次闪烁。
+  if (!grid.childElementCount) grid.innerHTML = '<div class="list-hint">收藏夹加载中…</div>';
   const auth = await ensureAuth();
   if (!auth.isLogin || !api.hasBridge) {
     favLoadToken += 1;
@@ -5662,15 +5433,14 @@ async function loadFav() {
     renderFavFolders(grid, mid, favCache.folders);
     return;
   }
-  // 已有页面内容时保持原样后台加载，避免“加载中”替换造成第二次闪烁。
-  if (!grid.childElementCount) grid.innerHTML = '<div class="list-hint">收藏夹加载中…</div>';
   if (favLoadPromise && favLoadingMid === mid) return favLoadPromise;
   const token = ++favLoadToken;
   favLoadingMid = mid;
   const request = (async () => {
     try {
-      const nav = await api.nav();
-      if (!nav.isLogin || !nav.mid) throw new Error('登录已过期');
+      // ensureAuth 已验证同一个 nav 接口。仅离线状态回到这里时重新验证。
+      const nav = auth.unverified ? await api.nav() : auth;
+      if (!nav?.isLogin || !nav.mid) throw new Error('登录已过期');
       const folders = await api.favFolders(nav.mid);
       if (token !== favLoadToken) return;
       favCache = { mid: Number(nav.mid), folders };
@@ -5725,6 +5495,8 @@ let radioRooms = [];
 let radioRoomIds = new Set();
 let radioLoadToken = 0;
 let followedLivesToken = 0;
+let followedLivesOwner, followedLivesRequestedAt = -Infinity;
+let radioLoading = false;
 let radioLoadingMore = false;
 let radioHasMore = true;
 let radioLoadedAt = 0;
@@ -5750,7 +5522,7 @@ function bindRadioCards(grid) {
 }
 
 async function loadMoreRadio() {
-  if (radioLoadingMore || !radioHasMore || !api.hasBridge || !radioRooms.length) return;
+  if (radioLoading || radioLoadingMore || !radioHasMore || !api.hasBridge || !radioRooms.length) return;
   const token = radioLoadToken;
   radioLoadingMore = true;
   const page = radioPage + 1;
@@ -5780,9 +5552,15 @@ async function loadMoreRadio() {
 
 // 关注的主播 · 正在直播：头像行，点击进入直播间
 async function loadFollowedLives() {
+  const owner = authState.isLogin && api.hasBridge ? String(authState.mid || '') : '';
+  if (owner === followedLivesOwner && Date.now() - followedLivesRequestedAt < 60000) return;
+  const changedOwner = followedLivesOwner && owner !== followedLivesOwner;
+  followedLivesOwner = owner;
+  followedLivesRequestedAt = Date.now();
   const token = ++followedLivesToken;
   const sec = $('liveFollowsSec');
-  if (!authState.isLogin || !api.hasBridge) { sec.hidden = true; return; }
+  if (!owner || changedOwner) sec.hidden = true;
+  if (!owner) return;
   try {
     const rooms = (await api.followedLives()).map(radioTrack);
     if (token !== followedLivesToken) return;
@@ -5799,12 +5577,14 @@ async function loadFollowedLives() {
       el.addEventListener('click', () => setQueue(rooms, '关注的主播 · 直播中', +el.dataset.lfi)));
   } catch (e) {
     if (token !== followedLivesToken) return;
+    followedLivesRequestedAt = -Infinity;
     console.error('关注主播直播列表加载失败', e);
     sec.hidden = true;
   }
 }
 
 async function loadRadio() {
+  if (radioLoading) return;
   const grid = $('grid-radio');
   // 60 秒内已加载过：保留现有列表与封面缓存，来回切换/滚动不再整表重拉
   if (radioRooms.length && Date.now() - radioLoadedAt < 60000) {
@@ -5812,17 +5592,16 @@ async function loadRadio() {
     return;
   }
   const token = ++radioLoadToken;
-  grid.innerHTML = '<div class="list-hint">正在连接 B 站直播电台…</div>';
-  radioPage = 1;
-  radioRooms = [];
-  radioRoomIds = new Set();
-  radioLoadingMore = false;
-  radioHasMore = true;
+  radioLoading = true;
+  // 离开再快速返回时复用请求；过期列表保留到新首屏就绪。
+  if (!radioRooms.length) grid.innerHTML = '<div class="list-hint">正在连接 B 站直播电台…</div>';
   loadFollowedLives(); // 不阻塞电台列表
   try {
     const rooms = (await api.rooms(1)).map(radioTrack);
     if (token !== radioLoadToken) return;
     if (!rooms.length) throw new Error('当前电台分区暂无开播房间');
+    radioPage = 1;
+    radioHasMore = true;
     radioRooms = rooms;
     radioRoomIds = new Set(rooms.map((r) => r.roomid).filter(Boolean));
     radioLoadedAt = Date.now();
@@ -5832,7 +5611,11 @@ async function loadRadio() {
   } catch (e) {
     if (token !== radioLoadToken) return;
     console.error(e);
+    if (radioRooms.length) return;
     grid.innerHTML = `<div class="list-hint">电台加载失败：${esc(e.message || e)}</div>`;
+  } finally {
+    radioLoading = false;
+    radioLoadingMore = false;
   }
 }
 
@@ -6256,8 +6039,12 @@ function initLanSync() {
   window.bili?.onLanSyncLibrary?.(({ scope, library, base }) => {
     if (scope !== dataNs) return;
     const localLibrary = typeof musicLibrary === 'undefined' ? [] : musicLibrary;
-    const merged = BiuLibrarySync.reconcile(base,
-      { version: 1, likes, library: localLibrary, playlists: customPlaylists }, library);
+    // 画像由 recommendation-desktop 独立合并，歌单 UI 无需再次处理整份听歌记录。
+    const collections = value => value && ({
+      version: value.version, likes: value.likes, library: value.library, playlists: value.playlists,
+    });
+    const merged = BiuLibrarySync.reconcile(collections(base),
+      { version: 1, likes, library: localLibrary, playlists: customPlaylists }, collections(library));
     likes = merged.likes; customPlaylists = merged.playlists;
     if (typeof musicLibrary !== 'undefined') musicLibrary = merged.library;
     saveLikes(); saveCustomPlaylists();
@@ -6299,7 +6086,7 @@ function initSettings() {
       [...segQ.children].forEach((x) => x.classList.toggle('on', x === b));
       toast('在线音质 · ' + b.textContent);
       const t = state.current;
-      if (t && !t.isLive && t.bvid && t.cid && api.hasBridge) {
+      if (t && !t.isLive && t.bvid && t.cid && api.hasBridge && !pendingPlaybackStart?.deferred) {
         const req = ++audioLoadToken;
         const media = activeMedia();
         const pos = Number.isFinite(media.currentTime) ? media.currentTime : audio.currentTime;
@@ -6954,11 +6741,10 @@ function init() {
   $('npDownBtn').addEventListener('click', goBack);
   $('liveBack').addEventListener('click', goBack);
   syncBackButtons();
-  document.addEventListener('pointerdown', activateSpectrum, { capture: true });
-  audio.addEventListener('play', activateSpectrum);
+  bindSpectrum(audio);
+  bindSpectrum(video);
   audio.addEventListener('play', () => { if (splitWave && !$('splitMask').hidden) splitWaveCursorLoop(); });
   audio.addEventListener('seeked', () => { if (splitWave && !$('splitMask').hidden) splitWaveCursorLoop(); });
-  video.addEventListener('play', activateSpectrum);
   syncToggleIcon();
 
   // 音量：持久化 + 拖动
@@ -7003,6 +6789,7 @@ function init() {
     $('npCover').innerHTML = DEFAULT_NP_COVER;
     $('mcArtHolder').innerHTML = DEFAULT_MC_ART;
     window.BiuPlayerSheetMotion.setArtwork(null);
+    applyArtColors(null);
     $('vTitle').textContent = '—';
     $('vUpName').textContent = '—';
     $('vUpFans').textContent = '';
@@ -7117,19 +6904,23 @@ function init() {
 
   renderQueue();
   loadLibrary();
-  loadFav();
-  loadRadio();
+  // Keep the first render and network slots for the home feed. A direct
+  // launch into one of the secondary tabs still needs its initial data.
+  if (document.body.dataset.view === 'fav') loadFav();
+  if (document.body.dataset.view === 'radio') loadRadio();
 }
 
 // 启动时先恢复 likes / 自建歌单 / 历史：主进程 JSON 仓优先，文件没有时回退 localStorage 并迁移过去
 (async () => {
+  const buckets = loadBuckets();
   let playbackSession;
   if (api.hasBridge && window.bili.storeGet) {
-    try { playbackSession = await window.bili.storeGet(PLAYBACK_SESSION_KEY); } catch (e) {}
+    try { playbackSession = await withTimeout(window.bili.storeGet(PLAYBACK_SESSION_KEY), 5000, '读取播放进度超时'); } catch (e) {}
   }
   playbackSession ??= store.get(PLAYBACK_SESSION_KEY, null);
-  await loadBuckets(); // 游客命名空间（登录后 renderAuth 会切到账号桶）
+  await buckets;
   init();
+  requestAnimationFrame(dismissBootMask);
   initPlaybackSession();
   await restorePlaybackSession(playbackSession);
 })();

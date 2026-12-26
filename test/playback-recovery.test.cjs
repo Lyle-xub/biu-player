@@ -87,6 +87,30 @@ test('failed refresh terminates once, while a later explicit click may retry', a
   assert.equal(h.calls[1].position, 83.5, 'retry retains the position even if a failed new source reset currentTime');
 });
 
+test('a silent mid-song stall refreshes once at the last position, respecting pause, progress and selection', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  for (const action of ['stalled', 'progress', 'pause', 'switch', 'muted-video']) {
+    const h = harness(true);
+    const media = action === 'muted-video' ? h.video : h.audio;
+    await media.play();
+    media.dispatchEvent(new Event('playing'));
+    media.dispatchEvent(new Event('waiting'));
+    t.mock.timers.tick(5000);
+    media.dispatchEvent(new Event('waiting'));
+    assert.equal(h.calls.length, 0);
+    if (action === 'progress') {
+      media.currentTime++;
+      media.dispatchEvent(new Event('timeupdate'));
+    }
+    if (action === 'pause') media.pause();
+    if (action === 'switch') h.select({ bvid: 'BVnew', cid: 2 });
+    t.mock.timers.tick(3000);
+    await Promise.resolve();
+    assert.equal(h.calls.length, action === 'stalled' ? 1 : 0, action);
+    if (action === 'stalled') assert.equal(h.calls[0].position, 83.5);
+  }
+});
+
 test('DASH resumes both tracks from the audio timeline, and stalled play receives a bounded refresh', async t => {
   const h = harness(true); h.video.currentTime = 81;
   await h.manager.resume();
@@ -113,11 +137,11 @@ for (const file of ['renderer/app.js', 'web/src/legacy/controller.js']) {
       pendingPlaybackStart: null, videoPreparePromise: null, videoPrepareKey: '', videoQualityOptions: [], videoQualityOptionsKey: '', lastLi: 0,
       $: () => element, fmt: String, segmentRange: () => ({ from: 60, to: 180 }),
       api: { hasBridge: true, media: url => url, view: async () => ({}), playUrl: async () => { requested++; return 'https://cdn.test/fresh'; } },
-      BiuPlaybackSession: require('../renderer/playback-session'), withTimeout: promise => promise,
+      BiuPlaybackRecovery: recovery, BiuPlaybackSession: require('../renderer/playback-session'), withTimeout: promise => promise,
       waitForPlaybackMetadata: async () => {}, resolveSourceTrack: async () => ({}),
       patchSlice: noop, requestAnimationFrame: noop, console, toast: noop, playbackRecovery: { reset: noop },
     };
-    for (const name of ['syncPlayingHeaderLayout', 'fillPlayingAttribution', 'syncToggleIcon', 'stopLiveDanmaku', 'setLiveTheater',
+    for (const name of ['scheduleHeaderLayout', 'fillPlayingAttribution', 'syncToggleIcon', 'stopLiveDanmaku', 'setLiveTheater',
       'destroyHls', 'fillPlayingBase', 'pushDeskLyric', 'resetFavState', 'savePlaybackSession', 'syncFavState', 'fillPlayingDetail',
       'syncProgress', 'applyArtColors', 'loadComments', 'loadLyrics', 'scheduleVideoWarmup']) context[name] = noop;
     vm.createContext(context); vm.runInContext(block, context);
@@ -154,11 +178,11 @@ for (const file of ['renderer/app.js', 'web/src/legacy/controller.js']) {
           return 'https://cdn.test/songB-fresh';
         },
       },
-      BiuPlaybackSession: require('../renderer/playback-session'), withTimeout: promise => promise,
+      BiuPlaybackRecovery: recovery, BiuPlaybackSession: require('../renderer/playback-session'), withTimeout: promise => promise,
       waitForPlaybackMetadata: async () => {}, resolveSourceTrack: async () => ({}),
       patchSlice: noop, requestAnimationFrame: noop, console: { error: noop }, toast: noop, playbackRecovery: { reset: noop },
     };
-    for (const name of ['syncPlayingHeaderLayout', 'fillPlayingAttribution', 'syncToggleIcon', 'stopLiveDanmaku', 'setLiveTheater',
+    for (const name of ['scheduleHeaderLayout', 'fillPlayingAttribution', 'syncToggleIcon', 'stopLiveDanmaku', 'setLiveTheater',
       'destroyHls', 'fillPlayingBase', 'pushDeskLyric', 'resetFavState', 'savePlaybackSession', 'syncFavState', 'fillPlayingDetail',
       'syncProgress', 'applyArtColors', 'loadComments', 'loadLyrics', 'scheduleVideoWarmup', 'go']) context[name] = noop;
     vm.createContext(context); vm.runInContext(block, context);
@@ -214,12 +238,12 @@ for (const file of ['renderer/app.js', 'web/src/legacy/controller.js']) {
         playUrls: async () => ['https://bad-cdn.example/a.m4s', 'https://good-cdn.example/a.m4s'],
         playUrl: async () => 'https://good-cdn.example/a.m4s',
       },
-      BiuPlaybackSession: require('../renderer/playback-session'), withTimeout: promise => promise,
+      BiuPlaybackRecovery: recovery, BiuPlaybackSession: require('../renderer/playback-session'), withTimeout: promise => promise,
       waitForPlaybackMetadata: async () => {}, resolveSourceTrack: async () => ({}),
       patchSlice: noop, requestAnimationFrame: noop, console: { error: noop },
       toast: (msg) => toasts.push(msg), playbackRecovery: { reset: noop },
     };
-    for (const name of ['syncPlayingHeaderLayout', 'fillPlayingAttribution', 'syncToggleIcon', 'stopLiveDanmaku', 'setLiveTheater',
+    for (const name of ['scheduleHeaderLayout', 'fillPlayingAttribution', 'syncToggleIcon', 'stopLiveDanmaku', 'setLiveTheater',
       'destroyHls', 'fillPlayingBase', 'pushDeskLyric', 'resetFavState', 'savePlaybackSession', 'syncFavState', 'fillPlayingDetail',
       'syncProgress', 'applyArtColors', 'loadComments', 'loadLyrics', 'scheduleVideoWarmup', 'go']) context[name] = noop;
     vm.createContext(context); vm.runInContext(block, context);
@@ -238,7 +262,7 @@ for (const file of ['renderer/app.js', 'web/src/legacy/controller.js']) {
     skipped.length = 0; toasts.length = 0;
     await context.playTrack(trackGone, { automatic: false, keepView: true });
     assert.equal(skipped.length, 0);
-    assert.match(toasts[0], /啥都木有/);
+    assert.match(toasts[0], /暂时无法获取这首歌，请稍后重试/);
     // 4. Silent startup restore of unavailable (-404 啥都木有) track emits NO toast and silently advances to next valid track
     skipped.length = 0; toasts.length = 0;
     context.state.queue = [trackGone, trackOk];

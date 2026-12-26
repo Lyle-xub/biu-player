@@ -523,7 +523,8 @@
     });
     return out;
   }
-  function createManager({ read, write, get, getLikes, getPlaylists = () => [], compute, beginDaily = () => () => {} }) {
+  function createManager({ read, write, writeBackground = write, get, getLikes, getPlaylists = () => [], compute,
+    beginDaily = () => () => {}, backgroundDaily, reconcileSaved }) {
     let snapshot = { ...normalize(null), ready: false, busy: false, error: '', revision: 0 };
     let initial, building, dailyJob = null, dailyEpoch = 0, writes = Promise.resolve(), edits = Promise.resolve();
     let refreshTimer, disposed = false, syncValue;
@@ -552,14 +553,14 @@
     const dailySelection = (state) => JSON.stringify([state.daily.profileId,
       state.profiles.find(p => p.id === state.daily.profileId)?.tags,
       ...['ignored', 'muted', 'blocked'].map(key => D.activeRules(state.daily[key]))]);
-    const commit = (next, refresh, normalizedInput = false) => {
+    const commit = (next, refresh, normalizedInput = false, persist = write) => {
       let normalized, resetFeed;
       const task = writes.catch(() => {}).then(async () => {
         const value = typeof next === 'function' ? await next(snapshot) : next;
         if (!value) return; // An unchanged sync must not rewrite/publish the profile.
         normalized = normalizedInput ? value : await normalizeAsync(value);
         resetFeed = typeof refresh === 'function' ? refresh(snapshot, normalized) : refresh;
-        return write(normalized);
+        return persist(normalized);
       }).then(() => {
         if (!normalized) return;
         if (dailySelection(snapshot) !== dailySelection(normalized)) dailyEpoch++;
@@ -587,14 +588,14 @@
           await commit(async (current) => {
             const learned = await normalizeAsync(current, true);
             return sameTagObjects(learned.auto.tags, current.auto.tags) ? null : learned;
-          }, false, true);
+          }, false, true, writeBackground);
           return;
         }
         emit({ busy: true, error: '' });
         const auto = await build(source, get, snapshot.auto, force, compute);
         if (disposed) return;
         await commit((current) => normalizeAsync({ ...current, auto }, true),
-          (current) => force && current.enabled && current.activeId === 'auto', true);
+          (current) => force && current.enabled && current.activeId === 'auto', true, force ? write : writeBackground);
         if (auto.failures) emit({ error: '部分视频标签暂未获取，已保留累计画像，可稍后重试' });
       })
         .catch((error) => { emit({ error: error.message }); })
@@ -667,6 +668,7 @@
           date: D.dayKey(), profileId, source: D.SOURCE, profileName: strict?.name || '自动画像', generatedAt: Date.now(), updatedAt: Date.now(),
           tracks: [], complete: false, rounds: 0, error: '', themes: searchProfile.tags.slice(0, 3).map((v) => v.name),
         };
+        const inBackground = () => !force && !resume && backgroundDaily?.();
         const save = async (final = false) => {
           if (stopped()) return;
           entry.updatedAt = Date.now();
@@ -680,9 +682,14 @@
               shownSongs: [...s.daily.shownSongs,...fresh.flatMap(t=>D.songKeys(t).map(key=>({key,at:saved.updatedAt})))],
               candidates: [...s.daily.candidates, ...saved.tracks],
               days: [...s.daily.days.filter(v=>v.date!==saved.date||v.profileId!==profileId),saved] };
-            // Progress changes only daily data; learned weights change on the timer.
+            // Desktop progress never changes listening events. Reuse the already
+            // normalized records instead of cloning up to 4,000 tracks per batch.
+            if (!final && inBackground()) {
+              const normalized = D.normalize({ ...daily, events: [] });
+              return { ...syncValue, daily: { ...normalized, events: s.daily.events } };
+            }
             return { ...syncValue, daily: final ? daily : compute ? await compute('dailyNormalize', daily) : D.normalize(daily) };
-          }, false, !final);
+          }, false, !final, !final && inBackground() ? writeBackground : write);
         };
         try {
           entry.error = '';
@@ -715,8 +722,11 @@
               failures = batch.every(v=>v.error) ? failures+1 : 0;
               if (stopped()) break;
               const items = batch.map(v=>v.value).filter(Boolean);
+              const count = entry.tracks.length;
               entry.tracks = await selectSongs(items,snapshot.daily,entry.tracks,24,artistLimit);
-              await save();
+              // Keep every new prefix recoverable. An empty background batch
+              // needs no checkpoint; completion and errors are always saved.
+              if (entry.tracks.length !== count || !inBackground()) await save();
               if(failures>=2) throw batch.find(v=>v.error).error;
             }
             entry.rounds++;
@@ -752,7 +762,7 @@
         await ready();
         if (!D.compact(event.track)) return;
         await commit(() => compute ? compute('profileListening', syncValue, event)
-          : { ...syncValue, daily: D.feedback(syncValue.daily, event) }, false, true);
+          : { ...syncValue, daily: D.feedback(syncValue.daily, event) }, false, true, writeBackground);
       },
       observeFeed(items) {
         observed.push(...(items || []));
@@ -763,7 +773,7 @@
             while (!disposed && observed.length) {
               const batch = observed; observed = [];
               await commit(() => compute ? compute('profileObserve', syncValue, batch)
-                : { ...syncValue, daily: D.observe(syncValue.daily, batch) }, false, true);
+                : { ...syncValue, daily: D.observe(syncValue.daily, batch) }, false, true, writeBackground);
             }
           }).catch(() => {}).finally(() => {
             observing = false;
@@ -792,6 +802,7 @@
           // queue; a slow worker result must not overwrite songs saved meanwhile.
           await commit(async (current) => {
             if (compute) return compute('profileReconcile', base, incoming, current);
+            if (reconcileSaved) return reconcileSaved(base, incoming, syncValue);
             const previous = normalize(current, false);
             const next = reconcile(base, incoming, previous);
             return JSON.stringify(next) === JSON.stringify(previous) ? null : next;

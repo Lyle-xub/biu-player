@@ -47,12 +47,12 @@
   }
   window.BiuAppUpdates = {
     beginRecommendation() {
-      bridge.updateActivity?.(1).catch(() => {});
+      bridge?.updateActivity?.(1).catch(() => {});
       let ended = false;
       return () => {
         if (ended) return;
         ended = true;
-        bridge.updateActivity?.(-1).catch(() => {});
+        bridge?.updateActivity?.(-1).catch(() => {});
       };
     },
     mount(host) {

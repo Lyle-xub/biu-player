@@ -1,6 +1,37 @@
 /* 页面过渡、可复用的背景纹理与封面淡入。 */
 (function (root) {
   let active = null;
+  // Keep non-interactive work away from the first paint, the slide, and
+  // carousel gestures. A continuous gesture must not starve persistence.
+  let busyUntil = 0, wake = null;
+  const pending = [];
+  function hold(ms) {
+    busyUntil = Math.max(busyUntil, Date.now() + ms);
+  }
+  function schedule() {
+    if (wake !== null || !pending.length) return;
+    const now = Date.now();
+    const wait = active ? pending[0].deadline - now : Math.max(16, busyUntil - now);
+    wake = root.setTimeout(runNext, Math.max(0, Math.min(wait, pending[0].deadline - now)));
+  }
+  function runNext() {
+    wake = null;
+    if (!pending.length) return;
+    const now = Date.now();
+    if ((active || busyUntil > now) && now < pending[0].deadline) return schedule();
+    const { callback } = pending.shift();
+    try { callback(); } finally { schedule(); }
+  }
+  function afterMotion(callback) {
+    if (!active && !pending.length && Date.now() >= busyUntil) return callback();
+    pending.push({ callback, deadline: Date.now() + 2000 });
+    schedule();
+  }
+  function settled() {
+    if (wake !== null) root.clearTimeout(wake);
+    wake = null;
+    schedule();
+  }
 
   function cancel() {
     active?.finish();
@@ -59,6 +90,7 @@
         controls.forEach((control, index) => { control.inert = controlInert[index]; });
         animations.forEach(animation => animation.cancel());
         complete();
+        settled();
       },
     };
     applyRoute(update, entering);
@@ -100,6 +132,7 @@
       if (active === transition) {
         active = null;
         complete();
+        settled();
       }
     } };
     active = transition;
@@ -163,6 +196,89 @@
       palette = [first, second];
     }
     paintPalette();
+  }
+
+  // Only these surfaces consume the artwork theme. Changing inherited
+  // properties on :root also dirties every offscreen playlist and feed card.
+  const colors = new Map();
+  let colorRequest = 0;
+  let cancelSample;
+  function sampleCover(data) {
+    if (!root.Worker || !root.OffscreenCanvas) return null;
+    return new Promise(resolve => {
+      let worker, timer;
+      const finish = pixels => {
+        root.clearTimeout(timer);
+        worker?.terminate();
+        cancelSample = null;
+        resolve(pixels);
+      };
+      try {
+        worker = root.BiuPlayerSheetMotion.createPaletteWorker();
+        cancelSample = () => finish(null);
+        timer = root.setTimeout(cancelSample, 4000);
+        worker.onmessage = event => finish(event.data);
+        worker.onerror = event => { event.preventDefault(); finish(null); };
+        worker.postMessage(data);
+      } catch { finish(null); }
+    });
+  }
+
+  async function colorize(url, readImage, changed) {
+    const request = ++colorRequest;
+    cancelSample?.();
+    if (!url) return;
+    const apply = ([light, middle, dark]) => {
+      if (request !== colorRequest) return;
+      document.body.style.backgroundColor = dark;
+      for (const element of document.querySelectorAll('.backdrop, .view-playing, .progress-pill')) {
+        element.style.setProperty('--art-1', light);
+        element.style.setProperty('--art-2', middle);
+        element.style.setProperty('--art-3', dark);
+      }
+      setPalette(light, middle);
+      changed();
+    };
+    const cached = colors.get(url);
+    if (cached) {
+      afterMotion(() => apply(cached));
+      return;
+    }
+    try {
+      const data = await readImage(url);
+      if (!data || request !== colorRequest) return;
+      // The first software draw can itself be costly even with a tiny canvas.
+      // Decode, resize and sample off-thread, then transfer just 2,304 bytes.
+      let pixels = await sampleCover(data);
+      if (request !== colorRequest) return;
+      if (!pixels) {
+        const image = new Image();
+        image.decoding = 'async';
+        image.src = data;
+        await image.decode();
+        await new Promise(resolve => afterMotion(resolve));
+        if (request !== colorRequest) return;
+        const canvas = document.createElement('canvas');
+        canvas.width = canvas.height = 24;
+        const ctx = canvas.getContext('2d', { willReadFrequently: true });
+        if (!ctx) return;
+        ctx.drawImage(image, 0, 0, 24, 24);
+        pixels = ctx.getImageData(0, 0, 24, 24).data;
+      }
+      afterMotion(() => {
+        if (request !== colorRequest) return;
+        let r = 0, g = 0, b = 0;
+        for (let i = 0; i < pixels.length; i += 4) {
+          r += pixels[i]; g += pixels[i + 1]; b += pixels[i + 2];
+        }
+        const shade = factor => 'rgb(' + [r, g, b].map(sum =>
+          Math.min(255, sum * factor / (pixels.length / 4)) | 0).join(',') + ')';
+        const result = [shade(1.35), shade(.7), shade(.18)];
+        if (colors.size >= 48) colors.delete(colors.keys().next().value);
+        colors.set(url, result);
+        apply(result);
+      });
+    } catch { /* An unavailable cover keeps the previous palette. */ }
   }
 
   let artworkUrl;
@@ -237,9 +353,9 @@
     if (!url) { showArtwork(host, null); return; }
     const image = new Image();
     image.decoding = 'async';
-    const show = () => {
+    const show = () => afterMotion(() => {
       if (request === artworkRequest && image.naturalWidth && image.naturalHeight) showArtwork(host, image);
-    };
+    });
     image.onload = () => image.decode ? image.decode().then(show, show) : show();
     image.onerror = () => {
       if (request === artworkRequest) { artworkUrl = undefined; showArtwork(host, null); }
@@ -255,5 +371,6 @@
     }, 140);
   });
 
-  root.BiuPlayerSheetMotion = { start, cancel, enterPage, setArtwork, setPalette };
+  root.BiuPlayerSheetMotion = { start, cancel, enterPage, setArtwork, setPalette, colorize, hold, afterMotion,
+    createPaletteWorker: () => new root.Worker('cover-palette-worker.js') };
 })(window);

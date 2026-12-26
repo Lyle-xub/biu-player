@@ -1,5 +1,5 @@
 import React from 'react';
-import { useSlice } from '../store.js';
+import { useViewSlice } from '../store.js';
 import { fmtFans } from '../legacy/html.js';
 import { VCard } from './VCard.jsx';
 
@@ -7,10 +7,8 @@ import { VCard } from './VCard.jsx';
  * controller 只 publish('search', ...) / publish('follows', ...)。
  * 筛选条 / 搜索框 / 翻页按钮的点击绑定仍在 controller init（id 不变）。 */
 export function SearchResults() {
-  const view = useSlice('view');
-  const active = !view || view === 'search';
-  const data = useSlice('search', active);
-  const follows = useSlice('follows', active) || {};
+  const data = useViewSlice('search', 'search');
+  const follows = useViewSlice('search', 'follows') || {};
   const A = window.biuActions;
   const kw = data ? data.kw : '';
   const videos = data ? data.videos : null;

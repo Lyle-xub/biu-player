@@ -109,7 +109,7 @@ export function NpCover() {
   const np = useSlice('np');
   return (
     <div className="np-cover" id="npCover">
-      {np && np.cover && np.cover.pic ? <img src={np.cover.pic} alt="" /> : defaultNpCover}
+      {np && np.cover && np.cover.pic ? <img decoding="async" src={np.cover.pic} alt="" /> : defaultNpCover}
     </div>
   );
 }

@@ -51,10 +51,11 @@ test('live rooms restore identity and pause intent, never obsolete stream URLs o
   assert.doesNotMatch(html.match(/<video id="liveVideo"[^>]*>/)[0], /autoplay/);
 });
 
-function harness() {
-  const source = fs.readFileSync(path.join(__dirname, '../renderer/app.js'), 'utf8');
+function harness(file = 'renderer/app.js') {
+  const source = fs.readFileSync(path.join(__dirname, '..', file), 'utf8');
   const block = source.slice(source.indexOf('const PLAYBACK_SESSION_KEY'), source.indexOf('/* ---------- B 站登录'));
   const calls = [];
+  const controls = {};
   const media = () => Object.assign(new EventTarget(), { currentTime: 83.5, paused: true, ended: false, volume: .35, muted: true });
   const audio = media(), video = media(), liveVideo = media();
   const window = Object.assign(new EventTarget(), { bili: {
@@ -66,12 +67,37 @@ function harness() {
     api: { hasBridge: true }, store: { set: (_key, value) => calls.push(['local', value]) },
     activeMedia: () => audio, videoModeOn: () => false, videoSoundMedia: () => audio,
     Date, setTimeout, clearTimeout, renderMode() {}, syncToggleIcon() {}, renderQueue() {},
+    fillPlayingBase() {}, fmt: String, segmentRange: track => track.isSegment ? track : null,
+    $: key => controls[key] ||= { style: {} },
     setVolume(value) { audio.volume = value; },
     go(view) { context.document.body.dataset.view = view; },
     async playTrack(track, options) { context.state.current = track; calls.push(['play', track, options]); },
   });
   vm.runInContext('let playMode = "loop";\n' + block, context);
-  return { context, calls, audio, window };
+  return { context, calls, audio, window, controls };
+}
+
+for (const file of ['renderer/app.js', 'web/src/legacy/controller.js']) {
+  test(`${file}: opening home restores the paused queue locally and does not lose its saved offset`, async () => {
+    const savedTrack = { ...song, isSegment: true, from: 50, to: 150 };
+    const { context, calls, controls, audio } = harness(file);
+    context.document.body.dataset.view = 'library';
+    audio.currentTime = 0;
+    await context.restorePlaybackSession(snapshot({ queue: [savedTrack], current: savedTrack, playing: true }));
+    assert.equal(calls.length, 0, 'startup must not resolve streams or load lyrics');
+    assert.equal(context.state.queue[0], context.state.current);
+    assert.equal(controls.ppCur.textContent, '33.5');
+    assert.equal(controls.ppFill.style.width, '33.50%');
+    context.writePlaybackSession(true);
+    assert.equal(calls[0][1].position, 83.5);
+    assert.equal(calls[0][1].playing, false);
+    assert.equal(calls[0][1].videoMode, true);
+    assert.equal(context.loadSavedTrack(true), true);
+    assert.equal(calls[1][0], 'play');
+    assert.deepEqual({ ...calls[1][2] }, { autoplay: true, startTime: 83.5, videoMode: true, keepView: true });
+    context.state.current = { ...song, bvid: 'BVother' };
+    assert.equal(context.loadSavedTrack(true), false, 'a stale snapshot cannot supersede a later selection');
+  });
 }
 
 test('startup restores seek and view without starting playback', async () => {
