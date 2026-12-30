@@ -86,7 +86,7 @@
   .progress-controls .pp-like.on { opacity: 1; color: var(--accent); }
   .progress-controls .pp-like.on svg { fill: currentColor; }
   .progress-controls #ppQueue { right: 8px; }
-  .progress-controls #ppPrev, .progress-controls #ppNext, .progress-controls #ppMode { display: none; }
+  .progress-controls #ppPrev, .progress-controls #ppNext, .progress-controls #ppMode, .progress-controls .pp-vol { display: none; }
   /* 进度缩成条底一条细线 */
   .progress-main { left: 12px; right: 12px; top: auto; bottom: 0; transform: none; gap: 0; }
   .progress-main .num { display: none; }
